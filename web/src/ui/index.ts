@@ -102,15 +102,9 @@ export class UI {
       sim.set_time(0);
     });
 
-    // Speed slider
+    // Speed slider (logarithmic: 0-100 slider maps to 0x-100x speed)
     this.speedSlider.addEventListener('input', () => {
-      const speed = parseInt(this.speedSlider.value);
-      this.speedValue.textContent = `${speed}x`;
-
-      const sim = this.app.getSimulation();
-      if (sim) {
-        sim.set_speed(speed);
-      }
+      this.updateSpeed();
     });
 
     // Color mode dropdown
@@ -239,6 +233,30 @@ export class UI {
     const ampm = hours < 12 ? 'AM' : 'PM';
     const displayHours = hours === 0 ? 12 : hours > 12 ? hours - 12 : hours;
     return `${displayHours}:${mins.toString().padStart(2, '0')} ${ampm}`;
+  }
+
+  // Convert slider value (0-100) to speed (0x-1000x) using logarithmic scale
+  private sliderToSpeed(sliderValue: number): number {
+    if (sliderValue === 0) return 0;
+    // Logarithmic: slider 50 → 10x, slider 100 → 1000x
+    // Formula: 1000 * 10^((slider - 100) / 33.33)
+    return 1000 * Math.pow(10, (sliderValue - 100) / 33.333);
+  }
+
+  private updateSpeed(): void {
+    const sliderValue = parseInt(this.speedSlider.value);
+    const speed = this.sliderToSpeed(sliderValue);
+    this.speedValue.textContent = `${Math.round(speed)}x`;
+
+    const sim = this.app.getSimulation();
+    if (sim) {
+      sim.set_speed(speed);
+    }
+  }
+
+  // Called after simulation is loaded to initialize speed
+  initializeSpeed(): void {
+    this.updateSpeed();
   }
 
   private updateLegend(mode: ColorMode): void {

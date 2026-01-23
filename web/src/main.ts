@@ -170,6 +170,9 @@ class App {
       // Hide loading, show UI
       this.hideLoading();
 
+      // Initialize UI with current simulation state
+      this.ui.initializeSpeed();
+
       // Start render loop
       this.lastTime = performance.now();
       this.render();

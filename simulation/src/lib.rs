@@ -908,7 +908,7 @@ impl Simulation {
 
     #[wasm_bindgen]
     pub fn set_speed(&mut self, multiplier: f32) {
-        self.speed_multiplier = multiplier.max(0.1).min(100.0);
+        self.speed_multiplier = multiplier.max(0.0).min(1000.0);
     }
 
     #[wasm_bindgen]
