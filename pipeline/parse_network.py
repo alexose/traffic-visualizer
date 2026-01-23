@@ -7,9 +7,11 @@ import argparse
 import struct
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Set
 import numpy as np
 from tqdm import tqdm
+
+from detect_bottlenecks import detect_all_bottlenecks, print_bottleneck_summary
 
 try:
     import osmium
@@ -39,6 +41,7 @@ class Edge:
     lanes: int
     oneway: bool
     road_type: int  # 0=highway, 1=arterial, 2=collector, 3=local
+    is_bottleneck: bool = False  # True if this edge is a lane drop or merge point
 
 
 # Road type classification
@@ -52,8 +55,57 @@ ROAD_TYPES = {
 # Default speed limits by road type (km/h)
 DEFAULT_SPEEDS = {0: 100, 1: 60, 2: 45, 3: 40}
 
-# Default lanes by road type
+# Default lanes by road type (old simple mapping, kept for fallback)
 DEFAULT_LANES = {0: 2, 1: 2, 2: 1, 3: 1}
+
+# Better default lanes by highway classification (total lanes, both directions)
+# These are realistic defaults based on typical road configurations
+DEFAULT_LANES_BY_CLASS = {
+    'motorway': 4,       # Major interstate highways typically 4+ lanes per direction
+    'motorway_link': 2,  # On/off ramps
+    'trunk': 3,          # Major highways (US routes)
+    'trunk_link': 1,     # Trunk ramps
+    'primary': 2,        # Primary arterials
+    'primary_link': 1,   # Primary turns
+    'secondary': 2,      # Secondary arterials
+    'secondary_link': 1, # Secondary turns
+    'tertiary': 2,       # Collector roads
+    'tertiary_link': 1,  # Tertiary turns
+    'residential': 1,    # Residential streets
+    'living_street': 1,  # Shared space streets
+    'unclassified': 1,   # Minor roads
+    'service': 1,        # Service roads, driveways
+}
+
+# Name-based lane count overrides for known high-capacity roads
+# These override the defaults for roads with specific names/refs
+KNOWN_LANE_COUNTS = {
+    # Oregon Interstates (per direction)
+    'I-5': 4,
+    'I 5': 4,
+    'Interstate 5': 4,
+    'I-84': 3,
+    'I 84': 3,
+    'Interstate 84': 3,
+    'I-205': 3,
+    'I 205': 3,
+    'Interstate 205': 3,
+    'I-405': 2,
+    'I 405': 2,
+    'Interstate 405': 2,
+    # US Routes
+    'US 26': 3,
+    'US-26': 3,
+    'US 30': 2,
+    'US-30': 2,
+    # State highways with known high capacity
+    'OR 217': 2,
+    'OR-217': 2,
+    'OR 99E': 2,
+    'OR-99E': 2,
+    'OR 99W': 2,
+    'OR-99W': 2,
+}
 
 
 class RoadHandler(osmium.SimpleHandler):
@@ -80,7 +132,13 @@ class RoadHandler(osmium.SimpleHandler):
             'highway': highway,
             'oneway': tags.get('oneway') == 'yes',
             'maxspeed': self._parse_speed(tags.get('maxspeed')),
-            'lanes': self._parse_lanes(tags.get('lanes'))
+            'lanes': self._parse_lanes(tags.get('lanes')),
+            # Phase 2: Directional lane data
+            'lanes_forward': self._parse_lanes(tags.get('lanes:forward')),
+            'lanes_backward': self._parse_lanes(tags.get('lanes:backward')),
+            # For name-based overrides
+            'name': tags.get('name', ''),
+            'ref': tags.get('ref', ''),
         })
 
     def _parse_speed(self, speed_str: Optional[str]) -> Optional[int]:
@@ -100,6 +158,71 @@ class RoadHandler(osmium.SimpleHandler):
             return int(lanes_str)
         except ValueError:
             return None
+
+
+def get_lane_count_for_way(way: dict) -> Tuple[int, int]:
+    """
+    Determine lane counts for forward and backward directions.
+
+    Returns: (forward_lanes, backward_lanes)
+    For one-way roads, backward_lanes will be 0.
+    """
+    highway = way['highway']
+    oneway = way['oneway']
+    name = way.get('name', '')
+    ref = way.get('ref', '')
+
+    # Check for directional lane data first (most accurate)
+    lanes_forward = way.get('lanes_forward')
+    lanes_backward = way.get('lanes_backward')
+    total_lanes = way.get('lanes')
+
+    # Check for name-based override
+    override_lanes = None
+    for pattern, lane_count in KNOWN_LANE_COUNTS.items():
+        if pattern in name or pattern in ref:
+            override_lanes = lane_count
+            break
+
+    # If we have explicit directional data, use it
+    if lanes_forward is not None:
+        fwd = lanes_forward
+    elif override_lanes is not None:
+        fwd = override_lanes
+    elif total_lanes is not None:
+        # Split total lanes between directions
+        if oneway:
+            fwd = total_lanes
+        else:
+            # For two-way roads, give slightly more to forward (odd lanes go forward)
+            fwd = (total_lanes + 1) // 2
+    else:
+        # Use highway class defaults
+        default = DEFAULT_LANES_BY_CLASS.get(highway, 1)
+        if oneway:
+            fwd = default
+        else:
+            fwd = (default + 1) // 2
+
+    # Backward lanes (only for two-way roads)
+    if oneway:
+        bwd = 0
+    elif lanes_backward is not None:
+        bwd = lanes_backward
+    elif override_lanes is not None:
+        bwd = override_lanes
+    elif total_lanes is not None:
+        bwd = total_lanes // 2
+    else:
+        default = DEFAULT_LANES_BY_CLASS.get(highway, 1)
+        bwd = default // 2
+
+    # Ensure at least 1 lane in each active direction
+    fwd = max(1, fwd)
+    if not oneway:
+        bwd = max(1, bwd)
+
+    return (fwd, bwd)
 
 
 def haversine_distance(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
@@ -156,8 +279,10 @@ def build_graph(handler: RoadHandler) -> Tuple[List[Node], List[Edge]]:
     for way in tqdm(handler.ways, desc="Building edges"):
         road_type = ROAD_TYPES[way['highway']]
         speed = way['maxspeed'] or DEFAULT_SPEEDS[road_type]
-        lanes = way['lanes'] or DEFAULT_LANES[road_type]
         oneway = way['oneway']
+
+        # Get directional lane counts
+        forward_lanes, backward_lanes = get_lane_count_for_way(way)
 
         # Split way at graph nodes
         segment_start = 0
@@ -180,18 +305,18 @@ def build_graph(handler: RoadHandler) -> Tuple[List[Node], List[Edge]]:
                         lon2, lat2 = handler.nodes[n2]
                         length += haversine_distance(lon1, lat1, lon2, lat2)
 
-                # Add forward edge
+                # Add forward edge with forward lane count
                 edges.append(Edge(
                     edge_id, old_to_new[from_id], old_to_new[to_id],
-                    length, speed, lanes, oneway, road_type
+                    length, speed, forward_lanes, oneway, road_type
                 ))
                 edge_id += 1
 
-                # Add reverse edge if not oneway
+                # Add reverse edge with backward lane count if not oneway
                 if not oneway:
                     edges.append(Edge(
                         edge_id, old_to_new[to_id], old_to_new[from_id],
-                        length, speed, lanes, False, road_type
+                        length, speed, backward_lanes, False, road_type
                     ))
                     edge_id += 1
 
@@ -207,13 +332,17 @@ def export_binary(nodes: List[Node], edges: List[Edge], output: Path):
     - Header: magic (4 bytes), version (4 bytes), num_nodes (4 bytes), num_edges (4 bytes)
     - Nodes: [lon: f32, lat: f32] * num_nodes
     - Edges: [from: u32, to: u32, length: f32, speed: u8, lanes: u8, flags: u8, road_type: u8] * num_edges
+
+    Flags byte:
+    - bit 0: oneway (1 = one-way road)
+    - bit 1: is_bottleneck (1 = lane drop or merge point)
     """
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with open(output, 'wb') as f:
         # Header
         f.write(b'ROAD')  # magic
-        f.write(struct.pack('<I', 1))  # version
+        f.write(struct.pack('<I', 2))  # version 2 (includes bottleneck flag)
         f.write(struct.pack('<I', len(nodes)))
         f.write(struct.pack('<I', len(edges)))
 
@@ -223,7 +352,7 @@ def export_binary(nodes: List[Node], edges: List[Edge], output: Path):
 
         # Edges
         for edge in tqdm(edges, desc="Writing edges"):
-            flags = (1 if edge.oneway else 0)
+            flags = (1 if edge.oneway else 0) | (2 if edge.is_bottleneck else 0)
             f.write(struct.pack('<IIf', edge.from_node, edge.to_node, edge.length))
             f.write(struct.pack('<BBBB', edge.speed_limit, edge.lanes, flags, edge.road_type))
 
@@ -253,6 +382,15 @@ def main():
 
     nodes, edges = build_graph(handler)
     print(f"Graph: {len(nodes)} nodes, {len(edges)} edges")
+
+    # Detect bottlenecks (lane drops and merge points)
+    print("Detecting bottlenecks...")
+    bottlenecks = detect_all_bottlenecks(edges)
+    print_bottleneck_summary(edges, bottlenecks)
+
+    # Mark edges with bottleneck flag
+    for edge_id, info in bottlenecks.items():
+        edges[edge_id].is_bottleneck = True
 
     export_binary(nodes, edges, output_file)
 

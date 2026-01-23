@@ -169,6 +169,7 @@ struct Cruiser {
     cruise_route: Vec<u32>,  // Edges to traverse while cruising
     route_idx: usize,
     edge_progress: f32,
+    lane: u8,                // which lane the cruiser is in
 }
 
 /// Parking state for the entire simulation
@@ -373,6 +374,7 @@ struct Edge {
     capacity: u16,   // vehicles per hour (derived from lanes + road_type)
     lanes: u8,
     road_type: u8,   // 0=highway, 1=arterial, 2=collector, 3=local
+    is_bottleneck: bool, // True if this edge is a lane drop or merge point
 }
 
 /// Congestion state for all edges
@@ -509,7 +511,7 @@ impl Network {
     /// Compute edge spatial capacity based on length and lanes
     /// This is the number of vehicles that can physically fit on the edge
     /// at "comfortable" flowing density (not jam density)
-    fn compute_spatial_capacity(length: f32, lanes: u8, road_type: u8) -> u16 {
+    fn compute_spatial_capacity(length: f32, lanes: u8, road_type: u8, is_bottleneck: bool) -> u16 {
         // Vehicle spacing at comfortable flow (meters per vehicle)
         // Using tighter spacing to make congestion more visible with our agent counts
         // Real-world spacing would be ~2 sec following distance, but we use less
@@ -524,7 +526,13 @@ impl Network {
         // Capacity = (length / spacing) * lanes
         // Minimum capacity of 1 vehicle per lane
         let capacity_per_lane = (length / spacing).max(1.0);
-        let total = (capacity_per_lane * lanes.max(1) as f32) as u16;
+        let base_capacity = capacity_per_lane * lanes.max(1) as f32;
+
+        // Bottlenecks have reduced effective capacity due to queue formation
+        // and merge friction. This creates natural congestion points.
+        let bottleneck_factor = if is_bottleneck { 0.7 } else { 1.0 };
+
+        let total = (base_capacity * bottleneck_factor) as u16;
         total.max(1)
     }
 
@@ -563,10 +571,12 @@ impl Network {
             let length = f32::from_le_bytes([buf16[8], buf16[9], buf16[10], buf16[11]]);
             let speed_kmh = buf16[12] as f32;
             let lanes = buf16[13].max(1);  // Read lanes from byte 13
+            let flags = buf16[14];          // Read flags from byte 14
             let road_type = buf16[15];      // Read road_type from byte 15
+            let is_bottleneck = (flags & 0x02) != 0;  // Bit 1 = bottleneck flag
             let speed = speed_kmh.max(10.0) * 1000.0 / 3600.0; // km/h to m/s
-            let capacity = Self::compute_spatial_capacity(length, lanes, road_type);
-            self.edges.push(Edge { from, to, length, speed, capacity, lanes, road_type });
+            let capacity = Self::compute_spatial_capacity(length, lanes, road_type, is_bottleneck);
+            self.edges.push(Edge { from, to, length, speed, capacity, lanes, road_type, is_bottleneck });
         }
 
         Ok(())
@@ -583,6 +593,39 @@ impl Network {
         let heading = (to.lat - from.lat).atan2(to.lon - from.lon);
 
         Some((lon, lat, heading))
+    }
+
+    /// Interpolate position along an edge with lane offset
+    /// Returns (lon, lat, heading) with the position offset perpendicular to the road
+    /// based on which lane the vehicle is in
+    fn interpolate_with_lane(&self, edge_id: u32, progress: f32, lane: u8) -> Option<(f32, f32, f32)> {
+        let edge = self.edges.get(edge_id as usize)?;
+        let from = self.nodes.get(edge.from as usize)?;
+        let to = self.nodes.get(edge.to as usize)?;
+
+        let lon = from.lon + (to.lon - from.lon) * progress;
+        let lat = from.lat + (to.lat - from.lat) * progress;
+        let heading = (to.lat - from.lat).atan2(to.lon - from.lon);
+
+        // Calculate perpendicular offset based on lane
+        // Lane width in degrees (roughly 3.5 meters at Portland's latitude ~45°)
+        // At 45° latitude, 1 degree longitude ≈ 78km, so 3.5m ≈ 0.000045°
+        // For latitude, 1 degree ≈ 111km, so 3.5m ≈ 0.000032°
+        let lane_width = 0.000035;
+
+        let lanes = edge.lanes.max(1) as f32;
+        // Center the lanes: if 3 lanes, offsets are -1, 0, +1 times lane_width
+        // lane 0 is rightmost (in direction of travel), lane n-1 is leftmost
+        let lane_offset = (lane as f32) - (lanes - 1.0) / 2.0;
+
+        // Perpendicular direction (90° clockwise from heading for right-hand traffic)
+        let perp_heading = heading - std::f32::consts::FRAC_PI_2;
+
+        // Apply offset perpendicular to road direction
+        let offset_lon = lane_offset * lane_width * perp_heading.cos();
+        let offset_lat = lane_offset * lane_width * perp_heading.sin();
+
+        Some((lon + offset_lon, lat + offset_lat, heading))
     }
 
     fn get_segments_for_render(&self) -> Vec<f32> {
@@ -887,6 +930,7 @@ struct Traveler {
     to_work: bool,        // direction
     current_zone: u16,    // current zone (for rerouting decisions)
     last_reroute_zone: u16, // last zone where we considered rerouting
+    lane: u8,             // which lane the vehicle is in (0 to lanes-1)
 }
 
 struct TravelState {
@@ -1233,6 +1277,15 @@ impl Simulation {
                             edge_transitions.push((ti, old_edge_id, new_edge_id));
                             traveler.edge_id = new_edge_id;
                             traveler.progress = 0.0;
+
+                            // Reassign lane for new edge - clamp to available lanes
+                            if let Some(new_edge) = self.network.edges.get(new_edge_id as usize) {
+                                let new_lanes = new_edge.lanes.max(1);
+                                if traveler.lane >= new_lanes {
+                                    // Lane doesn't exist, pick one based on agent_id
+                                    traveler.lane = (traveler.agent_id as u8) % new_lanes;
+                                }
+                            }
                         }
                     } else {
                         // Flow constrained - must wait in queue
@@ -1301,6 +1354,17 @@ impl Simulation {
                     self.trips_completed += 1;
                 } else {
                     // Start cruising
+                    // Assign a lane for cruising based on first edge
+                    let cruise_lane = if let Some(first_edge_id) = cruise_route.first() {
+                        if let Some(edge) = self.network.edges.get(*first_edge_id as usize) {
+                            (traveler.agent_id as u8) % edge.lanes.max(1)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+
                     let cruiser = Cruiser {
                         agent_idx: traveler.agent_id,
                         target_zone,
@@ -1308,6 +1372,7 @@ impl Simulation {
                         cruise_route,
                         route_idx: 0,
                         edge_progress: 0.0,
+                        lane: cruise_lane,
                     };
                     self.parking.cruisers.push(cruiser);
                     self.travelers.travelers.swap_remove(ti);
@@ -1536,6 +1601,14 @@ impl Simulation {
 
         self.agents.status[idx] = if to_work { Status::ToWork } else { Status::ToHome };
 
+        // Assign initial lane based on agent_id for variety
+        // Use modulo of lanes available on first edge
+        let initial_lane = if let Some(edge) = self.network.edges.get(first_edge as usize) {
+            (agent_id as u8) % edge.lanes.max(1)
+        } else {
+            0
+        };
+
         self.travelers.travelers.push(Traveler {
             agent_id,
             route: route.clone(),
@@ -1545,6 +1618,7 @@ impl Simulation {
             to_work,
             current_zone: from_zone,
             last_reroute_zone: from_zone,
+            lane: initial_lane,
         });
     }
 
@@ -1719,6 +1793,14 @@ impl Simulation {
                         if c.route_idx < c.cruise_route.len() {
                             let next_edge = c.cruise_route[c.route_idx];
                             self.congestion.enter_edge(next_edge as usize);
+
+                            // Update lane for new edge
+                            if let Some(new_edge) = self.network.edges.get(next_edge as usize) {
+                                let new_lanes = new_edge.lanes.max(1);
+                                if c.lane >= new_lanes {
+                                    c.lane = (c.agent_idx as u8) % new_lanes;
+                                }
+                            }
                         }
                     }
                 }
@@ -1746,6 +1828,11 @@ impl Simulation {
                     // Enter first edge of new route
                     let first_edge = c.cruise_route[0];
                     self.congestion.enter_edge(first_edge as usize);
+
+                    // Assign lane for new route
+                    if let Some(edge) = self.network.edges.get(first_edge as usize) {
+                        c.lane = (c.agent_idx as u8) % edge.lanes.max(1);
+                    }
                 }
             }
 
@@ -1787,7 +1874,10 @@ impl Simulation {
         let mut result = Vec::with_capacity(self.travelers.travelers.len() * 6);
 
         for traveler in &self.travelers.travelers {
-            if let Some((lon, lat, heading)) = self.network.interpolate(traveler.edge_id, traveler.progress) {
+            // Use lane-aware interpolation to offset vehicles side-by-side
+            if let Some((lon, lat, heading)) = self.network.interpolate_with_lane(
+                traveler.edge_id, traveler.progress, traveler.lane
+            ) {
                 // Bounds check
                 if lon >= min_lon && lon <= max_lon && lat >= min_lat && lat <= max_lat {
                     let edge = &self.network.edges[traveler.edge_id as usize];
@@ -2064,6 +2154,34 @@ impl Simulation {
         result
     }
 
+    /// Get road segments with full data for visualization modes
+    /// Format: [from_lon, from_lat, to_lon, to_lat, road_type, congestion_ratio, lanes, is_bottleneck, ...]
+    #[wasm_bindgen]
+    pub fn get_road_segments_full(&self) -> Vec<f32> {
+        let mut result = Vec::with_capacity(self.network.edges.len() * 8);
+
+        for (i, edge) in self.network.edges.iter().enumerate() {
+            if let (Some(from), Some(to)) = (
+                self.network.nodes.get(edge.from as usize),
+                self.network.nodes.get(edge.to as usize)
+            ) {
+                let occupancy = self.congestion.occupancy.get(i).copied().unwrap_or(0);
+                let congestion_ratio = (occupancy as f32) / (edge.capacity as f32).max(1.0);
+
+                result.push(from.lon);
+                result.push(from.lat);
+                result.push(to.lon);
+                result.push(to.lat);
+                result.push(edge.road_type as f32);
+                result.push(congestion_ratio);
+                result.push(edge.lanes as f32);
+                result.push(if edge.is_bottleneck { 1.0 } else { 0.0 });
+            }
+        }
+
+        result
+    }
+
     #[wasm_bindgen]
     pub fn num_road_segments(&self) -> u32 {
         self.network.edges.len() as u32
@@ -2105,7 +2223,10 @@ impl Simulation {
             }
 
             let edge_id = cruiser.cruise_route[cruiser.route_idx];
-            if let Some((lon, lat, heading)) = self.network.interpolate(edge_id, cruiser.edge_progress) {
+            // Use lane-aware interpolation for side-by-side positioning
+            if let Some((lon, lat, heading)) = self.network.interpolate_with_lane(
+                edge_id, cruiser.edge_progress, cruiser.lane
+            ) {
                 // Bounds check
                 if lon >= min_lon && lon <= max_lon && lat >= min_lat && lat <= max_lat {
                     let speed = self.congestion.get_speed(edge_id as usize);

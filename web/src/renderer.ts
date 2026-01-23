@@ -8,7 +8,7 @@ import { Camera } from './camera';
 export type ColorMode = 'trip_type' | 'frustration' | 'speed' | 'direction';
 
 // Color modes for road rendering
-export type RoadColorMode = 'road_type' | 'congestion';
+export type RoadColorMode = 'road_type' | 'congestion' | 'lanes' | 'bottleneck';
 
 // Vertex shader for roads
 const ROAD_VERTEX_SHADER = `#version 300 es
@@ -19,14 +19,20 @@ uniform mat4 u_viewProjection;
 in vec2 a_position;
 in float a_roadType;
 in float a_congestion;
+in float a_lanes;
+in float a_isBottleneck;
 
 out float v_roadType;
 out float v_congestion;
+out float v_lanes;
+out float v_isBottleneck;
 
 void main() {
   gl_Position = u_viewProjection * vec4(a_position, 0.0, 1.0);
   v_roadType = a_roadType;
   v_congestion = a_congestion;
+  v_lanes = a_lanes;
+  v_isBottleneck = a_isBottleneck;
 }
 `;
 
@@ -35,10 +41,12 @@ const ROAD_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 uniform float u_roadOpacity;
-uniform int u_roadColorMode;  // 0=road_type, 1=congestion
+uniform int u_roadColorMode;  // 0=road_type, 1=congestion, 2=lanes, 3=bottleneck
 
 in float v_roadType;
 in float v_congestion;
+in float v_lanes;
+in float v_isBottleneck;
 out vec4 fragColor;
 
 void main() {
@@ -65,6 +73,32 @@ void main() {
     // Make roads with no traffic dimmer
     float brightness = c > 0.01 ? 1.0 : 0.3;
     color *= brightness;
+  } else if (u_roadColorMode == 2) {
+    // Lane count coloring: more lanes = bluer/cooler, fewer = warmer
+    // 4+ lanes: Blue (high capacity)
+    // 3 lanes: Green
+    // 2 lanes: Yellow
+    // 1 lane: Red-brown (potential bottleneck)
+    float lanes = v_lanes;
+    if (lanes >= 4.0) {
+      color = vec3(0.2, 0.5, 1.0);       // Blue - high capacity
+    } else if (lanes >= 3.0) {
+      color = vec3(0.3, 0.8, 0.4);       // Green
+    } else if (lanes >= 2.0) {
+      color = vec3(0.9, 0.8, 0.3);       // Yellow
+    } else {
+      color = vec3(0.7, 0.4, 0.3);       // Red-brown - low capacity
+    }
+  } else if (u_roadColorMode == 3) {
+    // Bottleneck highlighting
+    if (v_isBottleneck > 0.5) {
+      // Bottleneck: bright orange/red gradient based on congestion
+      float c = clamp(v_congestion, 0.0, 1.0);
+      color = mix(vec3(1.0, 0.6, 0.1), vec3(1.0, 0.2, 0.2), c);
+    } else {
+      // Non-bottleneck: dim gray
+      color = vec3(0.3, 0.3, 0.35);
+    }
   } else {
     // Color by road type (default)
     if (v_roadType < 0.5) {
@@ -351,7 +385,7 @@ export class Renderer {
 
   private initShaders(): void {
     this.roadProgram = this.createProgram(ROAD_VERTEX_SHADER, ROAD_FRAGMENT_SHADER, {
-      attributes: ['a_position', 'a_roadType', 'a_congestion'],
+      attributes: ['a_position', 'a_roadType', 'a_congestion', 'a_lanes', 'a_isBottleneck'],
       uniforms: ['u_viewProjection', 'u_roadOpacity', 'u_roadColorMode'],
     });
 
@@ -476,9 +510,9 @@ export class Renderer {
 
     // Convert segments to line vertices
     // Input: [from_lon, from_lat, to_lon, to_lat, road_type, ...]
-    // Output: [lon, lat, road_type, congestion, lon, lat, road_type, congestion, ...]
+    // Output: [lon, lat, road_type, congestion, lanes, is_bottleneck, ...]
     const vertexCount = (segments.length / 5) * 2;
-    const vertices = new Float32Array(vertexCount * 4);
+    const vertices = new Float32Array(vertexCount * 6);
     console.log('Creating', vertexCount, 'vertices');
 
     let vi = 0;
@@ -494,12 +528,16 @@ export class Renderer {
       vertices[vi++] = fromLat;
       vertices[vi++] = roadType;
       vertices[vi++] = 0.0; // congestion placeholder
+      vertices[vi++] = 1.0; // lanes placeholder
+      vertices[vi++] = 0.0; // is_bottleneck placeholder
 
       // End vertex
       vertices[vi++] = toLon;
       vertices[vi++] = toLat;
       vertices[vi++] = roadType;
       vertices[vi++] = 0.0; // congestion placeholder
+      vertices[vi++] = 1.0; // lanes placeholder
+      vertices[vi++] = 0.0; // is_bottleneck placeholder
     }
 
     this.uploadRoadVertices(vertices, vertexCount);
@@ -512,9 +550,9 @@ export class Renderer {
   setRoadDataWithCongestion(segments: Float32Array): void {
     // Convert segments to line vertices
     // Input: [from_lon, from_lat, to_lon, to_lat, road_type, congestion_ratio, ...]
-    // Output: [lon, lat, road_type, congestion, lon, lat, road_type, congestion, ...]
+    // Output: [lon, lat, road_type, congestion, lanes, is_bottleneck, ...]
     const vertexCount = (segments.length / 6) * 2;
-    const vertices = new Float32Array(vertexCount * 4);
+    const vertices = new Float32Array(vertexCount * 6);
 
     let vi = 0;
     for (let i = 0; i < segments.length; i += 6) {
@@ -530,12 +568,58 @@ export class Renderer {
       vertices[vi++] = fromLat;
       vertices[vi++] = roadType;
       vertices[vi++] = congestion;
+      vertices[vi++] = 1.0; // lanes placeholder
+      vertices[vi++] = 0.0; // is_bottleneck placeholder
 
       // End vertex
       vertices[vi++] = toLon;
       vertices[vi++] = toLat;
       vertices[vi++] = roadType;
       vertices[vi++] = congestion;
+      vertices[vi++] = 1.0; // lanes placeholder
+      vertices[vi++] = 0.0; // is_bottleneck placeholder
+    }
+
+    this.uploadRoadVertices(vertices, vertexCount);
+  }
+
+  /**
+   * Set road segment data with full information (including lanes and bottleneck)
+   * Format: [from_lon, from_lat, to_lon, to_lat, road_type, congestion_ratio, lanes, is_bottleneck, ...]
+   */
+  setRoadDataFull(segments: Float32Array): void {
+    // Convert segments to line vertices
+    // Input: [from_lon, from_lat, to_lon, to_lat, road_type, congestion_ratio, lanes, is_bottleneck, ...]
+    // Output: [lon, lat, road_type, congestion, lanes, is_bottleneck, ...]
+    const vertexCount = (segments.length / 8) * 2;
+    const vertices = new Float32Array(vertexCount * 6);
+
+    let vi = 0;
+    for (let i = 0; i < segments.length; i += 8) {
+      const fromLon = segments[i];
+      const fromLat = segments[i + 1];
+      const toLon = segments[i + 2];
+      const toLat = segments[i + 3];
+      const roadType = segments[i + 4];
+      const congestion = segments[i + 5];
+      const lanes = segments[i + 6];
+      const isBottleneck = segments[i + 7];
+
+      // Start vertex
+      vertices[vi++] = fromLon;
+      vertices[vi++] = fromLat;
+      vertices[vi++] = roadType;
+      vertices[vi++] = congestion;
+      vertices[vi++] = lanes;
+      vertices[vi++] = isBottleneck;
+
+      // End vertex
+      vertices[vi++] = toLon;
+      vertices[vi++] = toLat;
+      vertices[vi++] = roadType;
+      vertices[vi++] = congestion;
+      vertices[vi++] = lanes;
+      vertices[vi++] = isBottleneck;
     }
 
     this.uploadRoadVertices(vertices, vertexCount);
@@ -549,7 +633,7 @@ export class Renderer {
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
 
     if (this.roadProgram) {
-      const stride = 16; // 4 floats * 4 bytes
+      const stride = 24; // 6 floats * 4 bytes
 
       // Position (lon, lat)
       gl.enableVertexAttribArray(this.roadProgram.attributes.a_position);
@@ -563,6 +647,18 @@ export class Renderer {
       if (this.roadProgram.attributes.a_congestion >= 0) {
         gl.enableVertexAttribArray(this.roadProgram.attributes.a_congestion);
         gl.vertexAttribPointer(this.roadProgram.attributes.a_congestion, 1, gl.FLOAT, false, stride, 12);
+      }
+
+      // Lanes
+      if (this.roadProgram.attributes.a_lanes >= 0) {
+        gl.enableVertexAttribArray(this.roadProgram.attributes.a_lanes);
+        gl.vertexAttribPointer(this.roadProgram.attributes.a_lanes, 1, gl.FLOAT, false, stride, 16);
+      }
+
+      // Is Bottleneck
+      if (this.roadProgram.attributes.a_isBottleneck >= 0) {
+        gl.enableVertexAttribArray(this.roadProgram.attributes.a_isBottleneck);
+        gl.vertexAttribPointer(this.roadProgram.attributes.a_isBottleneck, 1, gl.FLOAT, false, stride, 20);
       }
     }
 
@@ -668,8 +764,13 @@ export class Renderer {
       gl.uniformMatrix4fv(this.roadProgram.uniforms.u_viewProjection, false, viewProjection);
       gl.uniform1f(this.roadProgram.uniforms.u_roadOpacity, this.roadOpacity);
 
-      // Set road color mode
-      const roadColorModeInt = this.roadColorMode === 'congestion' ? 1 : 0;
+      // Set road color mode: 0=road_type, 1=congestion, 2=lanes, 3=bottleneck
+      const roadColorModeInt = {
+        'road_type': 0,
+        'congestion': 1,
+        'lanes': 2,
+        'bottleneck': 3,
+      }[this.roadColorMode] || 0;
       gl.uniform1i(this.roadProgram.uniforms.u_roadColorMode, roadColorModeInt);
 
       gl.bindVertexArray(this.roadVAO);
