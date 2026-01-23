@@ -602,7 +602,7 @@ impl Simulation {
             routes: Routes::new(),
             agents: AgentData::new(),
             travelers: TravelState { travelers: Vec::new() },
-            current_time: 0.0,
+            current_time: 270.0,  // Start at 4:30 AM
             speed_multiplier: 1.0,
             paused: false,
             trips_completed: 0,
