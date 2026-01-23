@@ -214,7 +214,8 @@ impl Network {
 
         let lon = from.lon + (to.lon - from.lon) * progress;
         let lat = from.lat + (to.lat - from.lat) * progress;
-        let heading = (to.lon - from.lon).atan2(to.lat - from.lat);
+        // atan2(dy, dx) gives angle from east (positive x-axis), matching quad orientation
+        let heading = (to.lat - from.lat).atan2(to.lon - from.lon);
 
         Some((lon, lat, heading))
     }
@@ -662,7 +663,8 @@ impl Simulation {
             return;
         }
 
-        let sim_minutes = dt * self.speed_multiplier;
+        // dt is in seconds from JavaScript, convert to minutes
+        let sim_minutes = (dt / 60.0) * self.speed_multiplier;
         self.current_time += sim_minutes;
 
         if self.current_time >= 1440.0 {

@@ -28,6 +28,8 @@ void main() {
 const ROAD_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
+uniform float u_roadOpacity;
+
 in float v_roadType;
 out vec4 fragColor;
 
@@ -44,7 +46,7 @@ void main() {
     color = vec3(0.3, 0.3, 0.35);     // Local - dark gray
   }
 
-  fragColor = vec4(color, 1.0);
+  fragColor = vec4(color, u_roadOpacity);
 }
 `;
 
@@ -239,6 +241,7 @@ interface ShaderProgram {
 export class Renderer {
   private gl: WebGL2RenderingContext;
   private colorMode: ColorMode = 'trip_type';
+  private roadOpacity: number = 0.15;
 
   // Shaders
   private roadProgram: ShaderProgram | null = null;
@@ -276,7 +279,7 @@ export class Renderer {
   private initShaders(): void {
     this.roadProgram = this.createProgram(ROAD_VERTEX_SHADER, ROAD_FRAGMENT_SHADER, {
       attributes: ['a_position', 'a_roadType'],
-      uniforms: ['u_viewProjection'],
+      uniforms: ['u_viewProjection', 'u_roadOpacity'],
     });
 
     this.agentProgram = this.createProgram(AGENT_VERTEX_SHADER, AGENT_FRAGMENT_SHADER, {
@@ -364,6 +367,10 @@ export class Renderer {
 
   getColorMode(): ColorMode {
     return this.colorMode;
+  }
+
+  setRoadOpacity(opacity: number): void {
+    this.roadOpacity = opacity;
   }
 
   resize(width: number, height: number, dpr: number): void {
@@ -496,8 +503,13 @@ export class Renderer {
     if (this.roadProgram && this.roadVertexCount > 0) {
       gl.useProgram(this.roadProgram.program);
       gl.uniformMatrix4fv(this.roadProgram.uniforms.u_viewProjection, false, viewProjection);
+      gl.uniform1f(this.roadProgram.uniforms.u_roadOpacity, this.roadOpacity);
 
       gl.bindVertexArray(this.roadVAO);
+
+      // Enable blending for road opacity
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
       // Set line width based on zoom (thicker lines when zoomed in)
       const zoom = camera.getZoom();
@@ -505,6 +517,8 @@ export class Renderer {
       gl.lineWidth(lineWidth); // Note: may not be supported on all platforms
 
       gl.drawArrays(gl.LINES, 0, this.roadVertexCount);
+
+      gl.disable(gl.BLEND);
 
       // Check for GL errors
       const err = gl.getError();

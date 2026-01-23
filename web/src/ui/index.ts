@@ -18,6 +18,8 @@ export class UI {
   private colorModeSelect: HTMLSelectElement;
   private legend: HTMLElement;
   private legendContent: HTMLElement;
+  private roadOpacitySlider: HTMLInputElement;
+  private roadOpacityValue: HTMLElement;
 
   private statActive: HTMLElement;
   private statHome: HTMLElement;
@@ -51,6 +53,8 @@ export class UI {
     this.colorModeSelect = document.getElementById('color-mode') as HTMLSelectElement;
     this.legend = document.getElementById('legend')!;
     this.legendContent = document.getElementById('legend-content')!;
+    this.roadOpacitySlider = document.getElementById('road-opacity') as HTMLInputElement;
+    this.roadOpacityValue = document.getElementById('road-opacity-value')!;
 
     this.statActive = document.getElementById('stat-active')!;
     this.statHome = document.getElementById('stat-home')!;
@@ -118,6 +122,13 @@ export class UI {
 
     // Initialize legend
     this.updateLegend('trip_type');
+
+    // Road opacity slider
+    this.roadOpacitySlider.addEventListener('input', () => {
+      const opacity = parseInt(this.roadOpacitySlider.value);
+      this.roadOpacityValue.textContent = `${opacity}%`;
+      this.app.setRoadOpacity(opacity / 100);
+    });
 
     // Follow agent
     this.followAgentBtn.addEventListener('click', () => {

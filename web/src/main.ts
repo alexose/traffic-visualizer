@@ -393,6 +393,10 @@ class App {
   setColorMode(mode: ColorMode): void {
     this.renderer.setColorMode(mode);
   }
+
+  setRoadOpacity(opacity: number): void {
+    this.renderer.setRoadOpacity(opacity);
+  }
 }
 
 // Start the app
