@@ -2,7 +2,7 @@
  * UI layer for controls, stats, and agent inspection
  */
 
-import type { App, SimulationStats, CongestionStats, AgentDetails, ColorMode, RoadColorMode } from '../main';
+import type { App, SimulationStats, CongestionStats, ParkingStats, AgentDetails, ColorMode, RoadColorMode } from '../main';
 
 export class UI {
   private app: App;
@@ -32,6 +32,9 @@ export class UI {
   private statCongestion: HTMLElement | null;
   private statCongestedEdges: HTMLElement | null;
   private statGridlocked: HTMLElement | null;
+  private statParked: HTMLElement | null;
+  private statCruising: HTMLElement | null;
+  private statAvgCruiseTime: HTMLElement | null;
 
   private agentPanel: HTMLElement;
   private agentIdSpan: HTMLElement;
@@ -70,6 +73,9 @@ export class UI {
     this.statCongestion = document.getElementById('stat-congestion');
     this.statCongestedEdges = document.getElementById('stat-congested-edges');
     this.statGridlocked = document.getElementById('stat-gridlocked');
+    this.statParked = document.getElementById('stat-parked');
+    this.statCruising = document.getElementById('stat-cruising');
+    this.statAvgCruiseTime = document.getElementById('stat-avg-cruise-time');
     this.roadColorModeSelect = document.getElementById('road-color-mode') as HTMLSelectElement;
 
     this.agentPanel = document.getElementById('agent-panel')!;
@@ -154,7 +160,7 @@ export class UI {
     });
   }
 
-  updateStats(stats: SimulationStats, congestionStats?: CongestionStats): void {
+  updateStats(stats: SimulationStats, congestionStats?: CongestionStats, parkingStats?: ParkingStats): void {
     // Update time display
     this.timeDisplay.textContent = this.formatTime(stats.current_time);
 
@@ -177,6 +183,19 @@ export class UI {
       }
       if (this.statGridlocked) {
         this.statGridlocked.textContent = congestionStats.gridlocked_edges.toLocaleString();
+      }
+    }
+
+    // Update parking stats if available
+    if (parkingStats) {
+      if (this.statParked) {
+        this.statParked.textContent = `${parkingStats.parked_count.toLocaleString()} / ${parkingStats.total_capacity.toLocaleString()}`;
+      }
+      if (this.statCruising) {
+        this.statCruising.textContent = parkingStats.cruising_count.toLocaleString();
+      }
+      if (this.statAvgCruiseTime) {
+        this.statAvgCruiseTime.textContent = `${parkingStats.avg_cruise_time.toFixed(1)} min`;
       }
     }
 
@@ -339,6 +358,11 @@ export class UI {
           <div class="legend-section-title">Other</div>
           <div class="legend-item"><div class="legend-color" style="background: rgb(242, 230, 179)"></div><span class="legend-label">Church</span></div>
           <div class="legend-item"><div class="legend-color" style="background: rgb(255, 140, 166)"></div><span class="legend-label">Social</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 153, 26)"></div><span class="legend-label">Cruising for Parking</span></div>
+        </div>
+        <div class="legend-section">
+          <div class="legend-section-title">Parked</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(128, 128, 128)"></div><span class="legend-label">Parked Vehicle</span></div>
         </div>
       `;
     } else if (mode === 'frustration') {

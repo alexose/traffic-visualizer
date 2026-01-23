@@ -142,6 +142,222 @@ fn trip_destination(id: u8) -> &'static str {
     }
 }
 
+// ============ Parking Data ============
+
+/// A parked vehicle with position for rendering
+struct ParkedVehicle {
+    agent_idx: u32,
+    lon: f32,
+    lat: f32,
+    edge_id: u32,
+    edge_offset: f32,  // Position along edge (0-1)
+    side_offset: f32,  // Offset perpendicular to road (-1 to 1)
+}
+
+/// Simple pseudo-random number generator for parking distribution
+fn simple_hash(seed: u32) -> f32 {
+    // Simple hash to get pseudo-random 0-1 value
+    let x = seed.wrapping_mul(1103515245).wrapping_add(12345);
+    ((x >> 16) & 0x7FFF) as f32 / 32767.0
+}
+
+/// An agent cruising for parking
+struct Cruiser {
+    agent_idx: u32,
+    target_zone: u16,
+    cruise_start_time: f32,
+    cruise_route: Vec<u32>,  // Edges to traverse while cruising
+    route_idx: usize,
+    edge_progress: f32,
+}
+
+/// Parking state for the entire simulation
+struct ParkingState {
+    // Per-zone parking capacity
+    street_capacity: Vec<u16>,     // Street parking spots per zone
+    offstreet_capacity: Vec<u16>,  // Garage/lot spots per zone
+    metered_capacity: Vec<u16>,    // Metered spots per zone
+
+    // Per-zone parking occupancy
+    street_occupied: Vec<u16>,     // Currently parked on street
+    offstreet_occupied: Vec<u16>,  // Currently in garages
+
+    // Parked vehicles (for rendering)
+    parked_vehicles: Vec<ParkedVehicle>,
+
+    // Cruising agents
+    cruisers: Vec<Cruiser>,
+    total_cruise_time: f32,  // Accumulated cruise time for statistics
+    cruises_completed: u32,  // Number of completed cruises (found parking)
+}
+
+impl ParkingState {
+    fn new() -> Self {
+        ParkingState {
+            street_capacity: Vec::new(),
+            offstreet_capacity: Vec::new(),
+            metered_capacity: Vec::new(),
+            street_occupied: Vec::new(),
+            offstreet_occupied: Vec::new(),
+            parked_vehicles: Vec::new(),
+            cruisers: Vec::new(),
+            total_cruise_time: 0.0,
+            cruises_completed: 0,
+        }
+    }
+
+    fn load(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut cursor = Cursor::new(data);
+        let mut buf4 = [0u8; 4];
+
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        if &buf4 != b"PARK" {
+            return Err("Invalid parking magic".to_string());
+        }
+
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        let _version = u32::from_le_bytes(buf4);
+
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        let num_zones = u32::from_le_bytes(buf4) as usize;
+
+        // Clear existing data
+        self.street_capacity.clear();
+        self.street_capacity.reserve(num_zones);
+        self.offstreet_capacity.clear();
+        self.offstreet_capacity.reserve(num_zones);
+        self.metered_capacity.clear();
+        self.metered_capacity.reserve(num_zones);
+
+        // Read per-zone data: [street: u16, offstreet: u16, metered: u16]
+        for _ in 0..num_zones {
+            let mut buf6 = [0u8; 6];
+            cursor.read_exact(&mut buf6).map_err(|e| e.to_string())?;
+            let street = u16::from_le_bytes([buf6[0], buf6[1]]);
+            let offstreet = u16::from_le_bytes([buf6[2], buf6[3]]);
+            let metered = u16::from_le_bytes([buf6[4], buf6[5]]);
+
+            // If zone has no parking data, give it baseline residential capacity
+            let street = if street == 0 && offstreet == 0 { 50 } else { street };
+
+            self.street_capacity.push(street);
+            self.offstreet_capacity.push(offstreet);
+            self.metered_capacity.push(metered);
+        }
+
+        // Initialize occupancy arrays
+        self.street_occupied = vec![0; num_zones];
+        self.offstreet_occupied = vec![0; num_zones];
+
+        Ok(())
+    }
+
+    /// Get total capacity for a zone
+    fn total_capacity(&self, zone: usize) -> u16 {
+        self.street_capacity.get(zone).copied().unwrap_or(0)
+            + self.offstreet_capacity.get(zone).copied().unwrap_or(0)
+    }
+
+    /// Get total occupied for a zone
+    fn total_occupied(&self, zone: usize) -> u16 {
+        self.street_occupied.get(zone).copied().unwrap_or(0)
+            + self.offstreet_occupied.get(zone).copied().unwrap_or(0)
+    }
+
+    /// Get street parking occupancy ratio for a zone (0.0 - 1.0)
+    fn street_occupancy_ratio(&self, zone: usize) -> f32 {
+        let capacity = self.street_capacity.get(zone).copied().unwrap_or(0);
+        let occupied = self.street_occupied.get(zone).copied().unwrap_or(0);
+        if capacity == 0 {
+            return 0.0;
+        }
+        (occupied as f32) / (capacity as f32)
+    }
+
+    /// Try to find parking in a zone. Returns true if spot found.
+    fn try_park(&mut self, zone: usize) -> bool {
+        // Try off-street first (doesn't affect road capacity)
+        let offstreet_cap = self.offstreet_capacity.get(zone).copied().unwrap_or(0);
+        let offstreet_occ = self.offstreet_occupied.get(zone).copied().unwrap_or(0);
+
+        if offstreet_occ < offstreet_cap {
+            if let Some(occ) = self.offstreet_occupied.get_mut(zone) {
+                *occ += 1;
+            }
+            return true;
+        }
+
+        // Try street parking
+        let street_cap = self.street_capacity.get(zone).copied().unwrap_or(0);
+        let street_occ = self.street_occupied.get(zone).copied().unwrap_or(0);
+
+        if street_occ < street_cap {
+            if let Some(occ) = self.street_occupied.get_mut(zone) {
+                *occ += 1;
+            }
+            return true;
+        }
+
+        // If zone has no parking data at all, assume unlimited residential parking
+        // (this handles zones outside the downtown parking data coverage)
+        if offstreet_cap == 0 && street_cap == 0 {
+            // Expand capacity dynamically for residential areas
+            if zone < self.street_capacity.len() {
+                self.street_capacity[zone] = 100;  // Give zone some capacity
+            }
+            if let Some(occ) = self.street_occupied.get_mut(zone) {
+                *occ += 1;
+            }
+            return true;
+        }
+
+        false
+    }
+
+    /// Release a parking spot in a zone
+    fn release_spot(&mut self, zone: usize) {
+        // Release from street first (more likely for short trips)
+        let street_occ = self.street_occupied.get(zone).copied().unwrap_or(0);
+        if street_occ > 0 {
+            if let Some(occ) = self.street_occupied.get_mut(zone) {
+                *occ = occ.saturating_sub(1);
+            }
+            return;
+        }
+
+        // Release from off-street
+        if let Some(occ) = self.offstreet_occupied.get_mut(zone) {
+            *occ = occ.saturating_sub(1);
+        }
+    }
+
+    /// Get aggregate statistics
+    fn get_stats(&self) -> ParkingStats {
+        let total_capacity: u32 = self.street_capacity.iter()
+            .zip(self.offstreet_capacity.iter())
+            .map(|(s, o)| (*s as u32) + (*o as u32))
+            .sum();
+
+        let parked_count: u32 = self.street_occupied.iter()
+            .zip(self.offstreet_occupied.iter())
+            .map(|(s, o)| (*s as u32) + (*o as u32))
+            .sum();
+
+        let avg_cruise_time = if self.cruises_completed > 0 {
+            self.total_cruise_time / self.cruises_completed as f32
+        } else {
+            0.0
+        };
+
+        ParkingStats {
+            total_capacity,
+            parked_count,
+            cruising_count: self.cruisers.len() as u32,
+            avg_cruise_time,
+        }
+    }
+}
+
 // ============ Network Data ============
 
 struct Node {
@@ -788,6 +1004,15 @@ pub struct CongestionStats {
     pub queued_vehicles: u32,     // Vehicles waiting at edge exits
 }
 
+/// Parking statistics
+#[derive(Serialize, Deserialize)]
+pub struct ParkingStats {
+    pub total_capacity: u32,      // Total parking spots
+    pub parked_count: u32,        // Currently parked vehicles
+    pub cruising_count: u32,      // Agents searching for parking
+    pub avg_cruise_time: f32,     // Average time spent cruising (minutes)
+}
+
 #[wasm_bindgen]
 pub struct Simulation {
     network: Network,
@@ -795,6 +1020,7 @@ pub struct Simulation {
     agents: AgentData,
     travelers: TravelState,
     congestion: CongestionState,
+    parking: ParkingState,
 
     current_time: f32,
     speed_multiplier: f32,
@@ -821,6 +1047,7 @@ impl Simulation {
             agents: AgentData::new(),
             travelers: TravelState { travelers: Vec::new() },
             congestion: CongestionState::new(0),
+            parking: ParkingState::new(),
             current_time: 270.0,  // Start at 4:30 AM
             speed_multiplier: 1.0,
             paused: false,
@@ -910,6 +1137,25 @@ impl Simulation {
     #[wasm_bindgen]
     pub fn load_cells(&mut self, _data: &[u8]) -> bool {
         true // No-op, cells not needed in fast sim
+    }
+
+    #[wasm_bindgen]
+    pub fn load_parking(&mut self, data: &[u8]) -> bool {
+        match self.parking.load(data) {
+            Ok(_) => {
+                let total: u32 = self.parking.street_capacity.iter()
+                    .zip(self.parking.offstreet_capacity.iter())
+                    .map(|(s, o)| (*s as u32) + (*o as u32))
+                    .sum();
+                console_log!("Loaded parking data: {} total spots across {} zones",
+                    total, self.parking.street_capacity.len());
+                true
+            }
+            Err(e) => {
+                console_log!("Parking load error: {}", e);
+                false
+            }
+        }
     }
 
     #[wasm_bindgen]
@@ -1013,31 +1259,87 @@ impl Simulation {
         for &(ti, last_edge_id) in completed.iter().rev() {
             let traveler = &self.travelers.travelers[ti];
             let agent_idx = traveler.agent_id as usize;
+            let to_work = traveler.to_work;
+
+            // Get destination zone
+            let dest_zone = if to_work {
+                self.agents.work_zone[agent_idx] as usize
+            } else {
+                self.agents.home_zone[agent_idx] as usize
+            };
 
             // Exit the last edge
             self.congestion.exit_edge(last_edge_id as usize);
 
-            self.agents.status[agent_idx] = if traveler.to_work {
-                Status::AtWork
-            } else {
-                Status::AtHome
-            };
+            // Try to find parking
+            if self.parking.try_park(dest_zone) {
+                // Successfully parked
+                self.agents.status[agent_idx] = if to_work {
+                    Status::AtWork
+                } else {
+                    Status::AtHome
+                };
 
-            self.travelers.travelers.swap_remove(ti);
-            self.trips_completed += 1;
+                // Add to parked vehicles for rendering - distribute along nearby edges
+                self.add_parked_vehicle(traveler.agent_id, last_edge_id, dest_zone as u16);
+
+                self.travelers.travelers.swap_remove(ti);
+                self.trips_completed += 1;
+            } else {
+                // No parking available - start cruising
+                let target_zone = dest_zone as u16;
+                let cruise_route = self.generate_cruise_route(last_edge_id, target_zone);
+
+                if cruise_route.is_empty() {
+                    // Fallback: just park anyway (edge case)
+                    self.agents.status[agent_idx] = if to_work {
+                        Status::AtWork
+                    } else {
+                        Status::AtHome
+                    };
+                    self.travelers.travelers.swap_remove(ti);
+                    self.trips_completed += 1;
+                } else {
+                    // Start cruising
+                    let cruiser = Cruiser {
+                        agent_idx: traveler.agent_id,
+                        target_zone,
+                        cruise_start_time: self.current_time,
+                        cruise_route,
+                        route_idx: 0,
+                        edge_progress: 0.0,
+                    };
+                    self.parking.cruisers.push(cruiser);
+                    self.travelers.travelers.swap_remove(ti);
+                }
+            }
         }
+
+        // Update cruisers
+        self.update_cruisers(dt_seconds);
     }
 
-    /// Update congested speeds for all edges (includes downstream pressure)
+    /// Update congested speeds for all edges (includes downstream pressure and parking impact)
     fn update_congested_speeds(&mut self) {
         self.congestion.last_update_time = self.current_time;
 
         for (i, edge) in self.network.edges.iter().enumerate() {
-            // Base congested speed from BPR function
+            // Get the zone for this edge
+            let from_node = edge.from as usize;
+            let zone = self.routes.node_to_zone.get(from_node).copied().unwrap_or(0) as usize;
+
+            // Calculate parking impact on road capacity
+            // Street parking reduces effective capacity when parking is full
+            let parking_factor = self.calculate_parking_factor(zone, edge.road_type);
+
+            // Calculate effective capacity (reduced by street parking)
+            let effective_capacity = ((edge.capacity as f32) * parking_factor) as u16;
+
+            // Base congested speed from BPR function with parking-adjusted capacity
             let base_speed = CongestionState::congested_speed(
                 edge.speed,
                 self.congestion.occupancy[i],
-                edge.capacity,
+                effective_capacity.max(1),
             );
 
             // Apply downstream pressure factor
@@ -1048,6 +1350,31 @@ impl Simulation {
 
         // Update zone congestion for rerouting decisions
         self.routes.update_zone_congestion(&self.congestion.occupancy, &self.network.edges);
+    }
+
+    /// Calculate parking impact factor on road capacity
+    /// Returns 0.8-1.0 where 0.8 means 20% capacity reduction from full street parking
+    fn calculate_parking_factor(&self, zone: usize, road_type: u8) -> f32 {
+        // Only apply parking impact to non-highway roads
+        if road_type == 0 {
+            return 1.0; // Highways have no street parking
+        }
+
+        let street_occupancy = self.parking.street_occupancy_ratio(zone);
+
+        // Maximum capacity reduction based on road type:
+        // - Arterials (type 1): up to 15% reduction
+        // - Collectors (type 2): up to 20% reduction
+        // - Local (type 3): up to 25% reduction
+        let max_reduction = match road_type {
+            1 => 0.15,
+            2 => 0.20,
+            _ => 0.25,
+        };
+
+        // Reduction is proportional to street parking occupancy
+        let reduction = max_reduction * street_occupancy;
+        1.0 - reduction
     }
 
     /// Calculate downstream pressure factor for an edge
@@ -1190,6 +1517,12 @@ impl Simulation {
             )
         };
 
+        // Release parking spot when departing
+        self.parking.release_spot(from_zone as usize);
+
+        // Remove from parked vehicles list
+        self.parking.parked_vehicles.retain(|pv| pv.agent_idx != agent_id);
+
         // Build full route: first_mile + zone_route + last_mile
         let route = self.routes.build_full_route(from_node, to_node, from_zone, to_zone, &self.network.edges);
 
@@ -1213,6 +1546,239 @@ impl Simulation {
             current_zone: from_zone,
             last_reroute_zone: from_zone,
         });
+    }
+
+    /// Add a parked vehicle distributed along roads in the zone
+    fn add_parked_vehicle(&mut self, agent_idx: u32, near_edge: u32, zone: u16) {
+        // Use agent_idx as seed for pseudo-random distribution
+        let hash1 = simple_hash(agent_idx);
+        let hash2 = simple_hash(agent_idx.wrapping_mul(7));
+        let hash3 = simple_hash(agent_idx.wrapping_mul(13));
+
+        // Find edges in or near this zone to park on
+        let mut candidate_edges: Vec<u32> = Vec::new();
+
+        // Start with nearby edges from the arrival point
+        if let Some(edge) = self.network.edges.get(near_edge as usize) {
+            let node = edge.to as usize;
+            if node < self.out_edges.len() {
+                for &e in &self.out_edges[node] {
+                    candidate_edges.push(e);
+                }
+            }
+            // Also add edges from the 'from' node
+            let from_node = edge.from as usize;
+            if from_node < self.out_edges.len() {
+                for &e in &self.out_edges[from_node] {
+                    candidate_edges.push(e);
+                }
+            }
+        }
+
+        // Add the arrival edge itself
+        candidate_edges.push(near_edge);
+
+        // Pick an edge based on hash
+        let edge_id = if candidate_edges.is_empty() {
+            near_edge
+        } else {
+            let idx = (hash1 * candidate_edges.len() as f32) as usize;
+            candidate_edges[idx.min(candidate_edges.len() - 1)]
+        };
+
+        // Random position along the edge (avoid very start/end)
+        let edge_offset = 0.1 + hash2 * 0.8;
+
+        // Small perpendicular offset to show cars parked on the side
+        let side_offset = if hash3 > 0.5 { 0.00003 } else { -0.00003 };
+
+        if let Some((base_lon, base_lat, heading)) = self.network.interpolate(edge_id, edge_offset) {
+            // Offset perpendicular to road direction
+            let perp_heading = heading + std::f32::consts::FRAC_PI_2;
+            let lon = base_lon + side_offset * perp_heading.cos();
+            let lat = base_lat + side_offset * perp_heading.sin();
+
+            self.parking.parked_vehicles.push(ParkedVehicle {
+                agent_idx,
+                lon,
+                lat,
+                edge_id,
+                edge_offset,
+                side_offset,
+            });
+        }
+    }
+
+    /// Generate a cruise loop route around the target zone
+    fn generate_cruise_route(&self, start_edge: u32, target_zone: u16) -> Vec<u32> {
+        let mut route = Vec::new();
+
+        // Get the end node of the start edge
+        let current_node = match self.network.edges.get(start_edge as usize) {
+            Some(e) => e.to,
+            None => return route,
+        };
+
+        // Simple approach: follow outgoing edges, preferring those in the same zone
+        // Generate a short loop of ~5-10 edges
+        let mut visited = std::collections::HashSet::new();
+        let mut node = current_node as usize;
+        visited.insert(node);
+
+        for _ in 0..10 {
+            if node >= self.out_edges.len() {
+                break;
+            }
+
+            let outgoing = &self.out_edges[node];
+            if outgoing.is_empty() {
+                break;
+            }
+
+            // Find an edge in or near target zone
+            let mut best_edge: Option<u32> = None;
+            let mut best_score = f32::MAX;
+
+            for &edge_id in outgoing {
+                if let Some(edge) = self.network.edges.get(edge_id as usize) {
+                    let to_node = edge.to as usize;
+                    if visited.contains(&to_node) {
+                        continue;
+                    }
+
+                    // Score: prefer edges in same zone, shorter edges
+                    let edge_zone = self.routes.node_to_zone.get(to_node)
+                        .copied()
+                        .unwrap_or(0);
+                    let zone_penalty = if edge_zone == target_zone { 0.0 } else { 1.0 };
+                    let length_score = edge.length / 100.0;
+                    let score = zone_penalty + length_score;
+
+                    if best_edge.is_none() || score < best_score {
+                        best_edge = Some(edge_id);
+                        best_score = score;
+                    }
+                }
+            }
+
+            if let Some(edge_id) = best_edge {
+                route.push(edge_id);
+                if let Some(edge) = self.network.edges.get(edge_id as usize) {
+                    node = edge.to as usize;
+                    visited.insert(node);
+                }
+            } else {
+                break;
+            }
+        }
+
+        route
+    }
+
+    /// Update all cruising agents
+    fn update_cruisers(&mut self, dt_seconds: f32) {
+        // Take cruisers out to avoid borrow conflicts
+        let cruisers = std::mem::take(&mut self.parking.cruisers);
+
+        let mut parked_cruisers = Vec::new();
+        let mut continue_cruising = Vec::new();
+
+        for cruiser in cruisers {
+            let target_zone = cruiser.target_zone as usize;
+
+            // Check for parking every few edges (represented by checking periodically)
+            let check_parking = cruiser.route_idx % 3 == 0 || cruiser.route_idx >= cruiser.cruise_route.len();
+            let found_parking = if check_parking {
+                self.parking.try_park(target_zone)
+            } else {
+                false
+            };
+
+            if found_parking {
+                // Found a spot!
+                parked_cruisers.push(cruiser);
+                continue;
+            }
+
+            // Still cruising
+            let mut c = cruiser;
+
+            // Progress along current edge
+            if c.route_idx < c.cruise_route.len() {
+                let edge_id = c.cruise_route[c.route_idx];
+                if let Some(edge) = self.network.edges.get(edge_id as usize) {
+                    let speed = self.congestion.get_speed(edge_id as usize);
+                    c.edge_progress += dt_seconds * speed / edge.length;
+
+                    if c.edge_progress >= 1.0 {
+                        // Move to next edge
+                        self.congestion.exit_edge(edge_id as usize);
+                        c.route_idx += 1;
+                        c.edge_progress = 0.0;
+
+                        if c.route_idx < c.cruise_route.len() {
+                            let next_edge = c.cruise_route[c.route_idx];
+                            self.congestion.enter_edge(next_edge as usize);
+                        }
+                    }
+                }
+            }
+
+            // If finished cruise route, generate a new one
+            if c.route_idx >= c.cruise_route.len() {
+                // Get last edge to continue from
+                let last_edge = c.cruise_route.last().copied().unwrap_or(0);
+                let new_route = self.generate_cruise_route(last_edge, c.target_zone);
+
+                if new_route.is_empty() {
+                    // Give up and park anyway after cruising too long
+                    let cruise_time = self.current_time - c.cruise_start_time;
+                    if cruise_time > 10.0 {
+                        // Force park after 10 minutes of cruising
+                        parked_cruisers.push(c);
+                        continue;
+                    }
+                } else {
+                    c.cruise_route = new_route;
+                    c.route_idx = 0;
+                    c.edge_progress = 0.0;
+
+                    // Enter first edge of new route
+                    let first_edge = c.cruise_route[0];
+                    self.congestion.enter_edge(first_edge as usize);
+                }
+            }
+
+            continue_cruising.push(c);
+        }
+
+        // Handle parked cruisers
+        for cruiser in parked_cruisers {
+            let agent_idx = cruiser.agent_idx as usize;
+            let cruise_time = self.current_time - cruiser.cruise_start_time;
+
+            // Update statistics
+            self.parking.total_cruise_time += cruise_time;
+            self.parking.cruises_completed += 1;
+
+            // Set agent status
+            let to_work = self.agents.status[agent_idx] == Status::ToWork;
+            self.agents.status[agent_idx] = if to_work {
+                Status::AtWork
+            } else {
+                Status::AtHome
+            };
+
+            // Add to parked vehicles
+            if let Some(edge_id) = cruiser.cruise_route.last().copied() {
+                self.add_parked_vehicle(cruiser.agent_idx, edge_id, cruiser.target_zone);
+            }
+
+            self.trips_completed += 1;
+        }
+
+        // Put back continuing cruisers
+        self.parking.cruisers = continue_cruising;
     }
 
     #[wasm_bindgen]
@@ -1503,6 +2069,92 @@ impl Simulation {
         self.network.edges.len() as u32
     }
 
+    /// Get parking statistics
+    #[wasm_bindgen]
+    pub fn get_parking_stats(&self) -> JsValue {
+        let stats = self.parking.get_stats();
+        serde_wasm_bindgen::to_value(&stats).unwrap_or(JsValue::NULL)
+    }
+
+    /// Get parked vehicles for rendering
+    /// Format: [lon, lat, lon, lat, ...]
+    #[wasm_bindgen]
+    pub fn get_parked_vehicles(&self, min_lon: f32, max_lon: f32, min_lat: f32, max_lat: f32) -> Vec<f32> {
+        let mut result = Vec::with_capacity(self.parking.parked_vehicles.len() * 2);
+
+        for pv in &self.parking.parked_vehicles {
+            // Bounds check
+            if pv.lon >= min_lon && pv.lon <= max_lon && pv.lat >= min_lat && pv.lat <= max_lat {
+                result.push(pv.lon);
+                result.push(pv.lat);
+            }
+        }
+
+        result
+    }
+
+    /// Get cruising agents for rendering
+    /// Format: [lon, lat, heading, speed, frustration, trip_type, ...]
+    #[wasm_bindgen]
+    pub fn get_cruising_agents(&self, min_lon: f32, max_lon: f32, min_lat: f32, max_lat: f32) -> Vec<f32> {
+        let mut result = Vec::with_capacity(self.parking.cruisers.len() * 6);
+
+        for cruiser in &self.parking.cruisers {
+            if cruiser.route_idx >= cruiser.cruise_route.len() {
+                continue;
+            }
+
+            let edge_id = cruiser.cruise_route[cruiser.route_idx];
+            if let Some((lon, lat, heading)) = self.network.interpolate(edge_id, cruiser.edge_progress) {
+                // Bounds check
+                if lon >= min_lon && lon <= max_lon && lat >= min_lat && lat <= max_lat {
+                    let speed = self.congestion.get_speed(edge_id as usize);
+
+                    // Calculate frustration based on cruise time
+                    let cruise_time = self.current_time - cruiser.cruise_start_time;
+                    let frustration = (cruise_time / 10.0).min(1.0); // Max frustration at 10 min
+
+                    // Use trip type 37 to indicate cruising (will render as orange)
+                    let trip_type = 37.0;
+
+                    result.push(lon);
+                    result.push(lat);
+                    result.push(heading);
+                    result.push(speed);
+                    result.push(frustration);
+                    result.push(trip_type);
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Get parking zone occupancy data for overlay
+    /// Format: [zone_lon, zone_lat, occupancy_ratio, ...] for all zones
+    #[wasm_bindgen]
+    pub fn get_parking_zone_data(&self) -> Vec<f32> {
+        let num_zones = self.routes.zones.len();
+        let mut result = Vec::with_capacity(num_zones * 3);
+
+        for (i, zone) in self.routes.zones.iter().enumerate() {
+            let capacity = self.parking.total_capacity(i);
+            let occupied = self.parking.total_occupied(i);
+
+            let occupancy_ratio = if capacity > 0 {
+                (occupied as f32) / (capacity as f32)
+            } else {
+                0.0
+            };
+
+            result.push(zone.lon);
+            result.push(zone.lat);
+            result.push(occupancy_ratio);
+        }
+
+        result
+    }
+
     #[wasm_bindgen]
     pub fn find_agent_at(&self, lon: f32, lat: f32, radius: f32) -> i32 {
         let mut best_id = -1i32;
@@ -1517,6 +2169,24 @@ impl Simulation {
                 if dist_sq < best_dist {
                     best_dist = dist_sq;
                     best_id = traveler.agent_id as i32;
+                }
+            }
+        }
+
+        // Also check cruising agents
+        for cruiser in &self.parking.cruisers {
+            if cruiser.route_idx >= cruiser.cruise_route.len() {
+                continue;
+            }
+            let edge_id = cruiser.cruise_route[cruiser.route_idx];
+            if let Some((agent_lon, agent_lat, _)) = self.network.interpolate(edge_id, cruiser.edge_progress) {
+                let dx = agent_lon - lon;
+                let dy = agent_lat - lat;
+                let dist_sq = dx * dx + dy * dy;
+
+                if dist_sq < best_dist {
+                    best_dist = dist_sq;
+                    best_id = cruiser.agent_idx as i32;
                 }
             }
         }

@@ -25,6 +25,13 @@ interface CongestionStats {
   queued_vehicles: number;
 }
 
+interface ParkingStats {
+  total_capacity: number;
+  parked_count: number;
+  cruising_count: number;
+  avg_cruise_time: number;
+}
+
 interface AgentDetails {
   id: number;
   status: string;
@@ -47,11 +54,15 @@ interface Simulation {
   load_routes(data: Uint8Array): boolean;
   load_cells(data: Uint8Array): boolean;
   load_agents(data: Uint8Array): boolean;
+  load_parking(data: Uint8Array): boolean;
   tick(dt: number): void;
   get_visible_agents(minLon: number, maxLon: number, minLat: number, maxLat: number): Float32Array;
+  get_parked_vehicles(minLon: number, maxLon: number, minLat: number, maxLat: number): Float32Array;
+  get_cruising_agents(minLon: number, maxLon: number, minLat: number, maxLat: number): Float32Array;
   get_agent_details(id: number): AgentDetails | null;
   get_stats(): SimulationStats;
   get_congestion_stats(): CongestionStats;
+  get_parking_stats(): ParkingStats;
   set_speed(multiplier: number): void;
   pause(): void;
   resume(): void;
@@ -218,8 +229,11 @@ class App {
       load_routes(): boolean { return true; }
       load_cells(): boolean { return true; }
       load_agents(): boolean { return true; }
+      load_parking(): boolean { return true; }
       tick(): void {}
       get_visible_agents(): Float32Array { return new Float32Array(0); }
+      get_parked_vehicles(): Float32Array { return new Float32Array(0); }
+      get_cruising_agents(): Float32Array { return new Float32Array(0); }
       get_agent_details(): AgentDetails | null { return null; }
       get_stats(): SimulationStats {
         return {
@@ -243,6 +257,14 @@ class App {
           max_occupancy: 0,
           active_edges: 0,
           queued_vehicles: 0,
+        };
+      }
+      get_parking_stats(): ParkingStats {
+        return {
+          total_capacity: 0,
+          parked_count: 0,
+          cruising_count: 0,
+          avg_cruise_time: 0,
         };
       }
       set_speed(): void {}
@@ -336,6 +358,7 @@ class App {
       { name: 'network', path: '/data/network.bin', loader: 'load_network' as const },
       { name: 'routes', path: '/data/routes.bin', loader: 'load_routes' as const },
       { name: 'agents', path: '/data/agents_fast.bin', loader: 'load_agents' as const },
+      { name: 'parking', path: '/data/parking.bin', loader: 'load_parking' as const },
     ];
 
     for (let i = 0; i < dataFiles.length; i++) {
@@ -425,8 +448,27 @@ class App {
         agents = sampled;
       }
 
-      // Update renderer
+      // Get cruising agents and combine with regular agents
+      let cruisingAgents = this.simulation.get_cruising_agents(
+        bounds.minLon, bounds.maxLon, bounds.minLat, bounds.maxLat
+      );
+
+      // Combine agents and cruising agents
+      if (cruisingAgents.length > 0) {
+        const combined = new Float32Array(agents.length + cruisingAgents.length);
+        combined.set(agents, 0);
+        combined.set(cruisingAgents, agents.length);
+        agents = combined;
+      }
+
+      // Update renderer with all agents
       this.renderer.setAgentData(agents);
+
+      // Get parked vehicles and update renderer
+      const parkedVehicles = this.simulation.get_parked_vehicles(
+        bounds.minLon, bounds.maxLon, bounds.minLat, bounds.maxLat
+      );
+      this.renderer.setParkedCarData(parkedVehicles);
 
       // Update road congestion data periodically (when in congestion mode)
       if (this.roadColorMode === 'congestion' && now - this.lastCongestionUpdate > this.congestionUpdateInterval) {
@@ -448,10 +490,11 @@ class App {
         this.renderer.setRoadDataWithCongestion(roadSegments);
       }
 
-      // Update UI stats (including congestion)
+      // Update UI stats (including congestion and parking)
       const stats = this.simulation.get_stats();
       const congestionStats = this.simulation.get_congestion_stats();
-      this.ui.updateStats(stats, congestionStats);
+      const parkingStats = this.simulation.get_parking_stats();
+      this.ui.updateStats(stats, congestionStats, parkingStats);
 
       // Debug: log agent counts periodically
       if (Math.floor(stats.current_time) % 60 === 0 && Math.floor(stats.current_time) !== this.lastLoggedTime) {
@@ -517,5 +560,5 @@ class App {
 const app = new App();
 app.start();
 
-export type { SimulationStats, CongestionStats, AgentDetails, Simulation, ColorMode, RoadColorMode };
+export type { SimulationStats, CongestionStats, ParkingStats, AgentDetails, Simulation, ColorMode, RoadColorMode };
 export { App };

@@ -3,7 +3,7 @@
 all: data wasm web
 
 # Data pipeline
-data: data/processed/network.bin data/processed/cells.bin data/processed/agents.bin
+data: data/processed/network.bin data/processed/cells.bin data/processed/agents.bin data/processed/parking.bin
 
 data/raw/portland.osm.pbf:
 	cd pipeline && python fetch_osm.py
@@ -25,6 +25,12 @@ data/processed/cells.bin: data/raw/rlis data/raw/census
 
 data/processed/agents.bin: data/processed/cells.bin data/raw/lehd
 	cd pipeline && python generate_population.py
+
+data/raw/parking:
+	cd pipeline && python fetch_parking.py
+
+data/processed/parking.bin: data/raw/parking data/processed/routes.bin
+	cd pipeline && python parse_parking.py
 
 # WASM simulation
 wasm:
@@ -56,6 +62,8 @@ data-quick:
 	cd pipeline && python fetch_osm.py --quick
 	cd pipeline && python parse_network.py --quick
 	cd pipeline && python generate_population.py --quick
+	cd pipeline && python fetch_parking.py --quick
+	cd pipeline && python parse_parking.py --quick
 
 # Demo data (synthetic data for development without external downloads)
 demo:

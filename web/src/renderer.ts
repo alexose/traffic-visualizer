@@ -223,6 +223,9 @@ vec3 getTripTypeColor(float tripType) {
     return vec3(0.45, 0.35, 0.7);                 // 24hr_store_shift
   }
 
+  // Cruising for parking (37): Orange
+  if (t == 37) return vec3(1.0, 0.6, 0.1);
+
   // Default
   return vec3(0.5, 0.5, 0.5);
 }
@@ -264,6 +267,37 @@ void main() {
 }
 `;
 
+// Vertex shader for parked cars (simple points)
+const PARKED_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+uniform mat4 u_viewProjection;
+uniform float u_pointSize;
+
+in vec2 a_position;
+
+void main() {
+  gl_Position = u_viewProjection * vec4(a_position, 0.0, 1.0);
+  gl_PointSize = u_pointSize;
+}
+`;
+
+// Fragment shader for parked cars (grey dots)
+const PARKED_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+out vec4 fragColor;
+
+void main() {
+  // Create a circular point
+  vec2 coord = gl_PointCoord - vec2(0.5);
+  if (length(coord) > 0.5) discard;
+
+  // Grey color for parked cars
+  fragColor = vec4(0.5, 0.5, 0.5, 0.8);
+}
+`;
+
 interface ShaderProgram {
   program: WebGLProgram;
   attributes: { [name: string]: number };
@@ -279,6 +313,7 @@ export class Renderer {
   // Shaders
   private roadProgram: ShaderProgram | null = null;
   private agentProgram: ShaderProgram | null = null;
+  private parkedProgram: ShaderProgram | null = null;
 
   // Road buffers
   private roadVAO: WebGLVertexArrayObject | null = null;
@@ -290,6 +325,11 @@ export class Renderer {
   private agentQuadBuffer: WebGLBuffer | null = null;
   private agentInstanceBuffer: WebGLBuffer | null = null;
   private agentCount: number = 0;
+
+  // Parked car buffers (simple points)
+  private parkedVAO: WebGLVertexArrayObject | null = null;
+  private parkedBuffer: WebGLBuffer | null = null;
+  private parkedCount: number = 0;
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
@@ -318,6 +358,11 @@ export class Renderer {
     this.agentProgram = this.createProgram(AGENT_VERTEX_SHADER, AGENT_FRAGMENT_SHADER, {
       attributes: ['a_position', 'a_heading', 'a_speed', 'a_frustration', 'a_tripType', 'a_vertex'],
       uniforms: ['u_viewProjection', 'u_agentSize', 'u_colorMode'],
+    });
+
+    this.parkedProgram = this.createProgram(PARKED_VERTEX_SHADER, PARKED_FRAGMENT_SHADER, {
+      attributes: ['a_position'],
+      uniforms: ['u_viewProjection', 'u_pointSize'],
     });
   }
 
@@ -392,6 +437,10 @@ export class Renderer {
        0.5,  0.3,  // top right
     ]);
     gl.bufferData(gl.ARRAY_BUFFER, quadVertices, gl.STATIC_DRAW);
+
+    // Parked car VAO (simple points)
+    this.parkedVAO = gl.createVertexArray();
+    this.parkedBuffer = gl.createBuffer();
   }
 
   setColorMode(mode: ColorMode): void {
@@ -523,6 +572,29 @@ export class Renderer {
   }
 
   /**
+   * Set parked car data for rendering
+   * Format: [lon, lat, lon, lat, ...]
+   */
+  setParkedCarData(positions: Float32Array): void {
+    const gl = this.gl;
+
+    this.parkedCount = positions.length / 2;
+
+    if (this.parkedCount === 0) return;
+
+    gl.bindVertexArray(this.parkedVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.parkedBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
+
+    if (this.parkedProgram) {
+      gl.enableVertexAttribArray(this.parkedProgram.attributes.a_position);
+      gl.vertexAttribPointer(this.parkedProgram.attributes.a_position, 2, gl.FLOAT, false, 0, 0);
+    }
+
+    gl.bindVertexArray(null);
+  }
+
+  /**
    * Set agent data for rendering
    * Format: [lon, lat, heading, speed, frustration, trip_type, ...]
    */
@@ -622,6 +694,27 @@ export class Renderer {
       }
     } else if (this.frameCount < 5) {
       console.log('Not rendering roads:', this.roadProgram ? 'has program' : 'no program', 'vertexCount:', this.roadVertexCount);
+    }
+
+    // Render parked cars (grey dots) - render before agents so they appear behind
+    if (this.parkedProgram && this.parkedCount > 0) {
+      gl.useProgram(this.parkedProgram.program);
+      gl.uniformMatrix4fv(this.parkedProgram.uniforms.u_viewProjection, false, viewProjection);
+
+      // Point size based on zoom level - smaller than agents
+      const zoom = camera.getZoom();
+      const pointSize = zoom < 12 ? 2 : zoom < 14 ? 3 : 4;
+      gl.uniform1f(this.parkedProgram.uniforms.u_pointSize, pointSize);
+
+      gl.bindVertexArray(this.parkedVAO);
+
+      // Enable blending for semi-transparent points
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+      gl.drawArrays(gl.POINTS, 0, this.parkedCount);
+
+      gl.disable(gl.BLEND);
     }
 
     // Render agents
