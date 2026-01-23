@@ -405,15 +405,40 @@ impl CongestionState {
         self.exits_this_tick.resize(edges.len(), 0);
 
         // Precompute max flow rates (vehicles per second) for each edge
-        // Based on standard highway capacity manual values
+        //
+        // Key insight: On highways, edge boundaries are arbitrary (just where OSM
+        // ways were split at interchanges). Traffic should flow freely between
+        // highway segments - the constraint is capacity (how many cars fit), not
+        // an artificial flow limit at each boundary.
+        //
+        // For non-highway roads with actual intersections, flow limits model
+        // signal timing and turning movements.
+        //
+        // We scale flow by edge length - longer edges should allow more throughput
+        // since vehicles spend more time on them before reaching the "boundary".
         self.max_exits_per_tick = edges.iter().map(|e| {
-            let flow_per_lane_per_second = match e.road_type {
-                0 => 0.5,   // Highway: ~1800 veh/hr/lane
-                1 => 0.35,  // Arterial: ~1260 veh/hr/lane
-                2 => 0.25,  // Collector: ~900 veh/hr/lane
-                _ => 0.15,  // Local: ~540 veh/hr/lane
+            // Base flow rate per lane per second at an intersection
+            let base_flow_per_lane = match e.road_type {
+                0 => 2.0,   // Highway: very high - no real intersection
+                1 => 0.4,   // Arterial: ~1440 veh/hr/lane (signal-controlled)
+                2 => 0.3,   // Collector: ~1080 veh/hr/lane
+                _ => 0.2,   // Local: ~720 veh/hr/lane
             };
-            flow_per_lane_per_second * e.lanes.max(1) as f32
+
+            // Scale by edge length: longer edges = more throughput
+            // A 1km highway segment should allow ~10x the flow of a 100m segment
+            // since vehicles have 10x more "travel time" before hitting the boundary
+            let length_factor = (e.length / 200.0).max(1.0).min(10.0);
+
+            // For highways, also scale by lanes more aggressively
+            // (highway lanes are "true" lanes, not turn lanes)
+            let lane_factor = if e.road_type == 0 {
+                e.lanes.max(1) as f32 * 1.5  // highways get bonus
+            } else {
+                e.lanes.max(1) as f32
+            };
+
+            base_flow_per_lane * lane_factor * length_factor
         }).collect();
     }
 
@@ -435,6 +460,13 @@ impl CongestionState {
         let current_exits = self.exits_this_tick[edge_id] as f32;
 
         current_exits < max_exits
+    }
+
+    /// Check if a highway-to-highway transition should skip flow limits
+    /// These are arbitrary edge boundaries, not real intersections
+    fn is_highway_continuation(from_type: u8, to_type: u8) -> bool {
+        // Both edges are highways (type 0) - this is just a continuous road
+        from_type == 0 && to_type == 0
     }
 
     /// Record that a vehicle exited this edge
@@ -1262,8 +1294,29 @@ impl Simulation {
                 if traveler.progress >= 1.0 {
                     let old_edge_id = traveler.edge_id;
 
+                    // Check if next edge exists and get its type
+                    let next_edge_type = if traveler.route_idx + 1 < traveler.route.len() {
+                        let next_id = traveler.route[traveler.route_idx + 1];
+                        self.network.edges.get(next_id as usize).map(|e| e.road_type)
+                    } else {
+                        None
+                    };
+
                     // Check flow constraint - can we exit?
-                    if self.congestion.can_exit(old_edge_id as usize, dt_seconds) {
+                    // Skip flow check for highway-to-highway transitions (not real intersections)
+                    let can_exit = if let Some(next_type) = next_edge_type {
+                        if CongestionState::is_highway_continuation(edge.road_type, next_type) {
+                            // Highway continuation - always allow (no intersection)
+                            true
+                        } else {
+                            self.congestion.can_exit(old_edge_id as usize, dt_seconds)
+                        }
+                    } else {
+                        // Trip ending - always allow
+                        true
+                    };
+
+                    if can_exit {
                         // Exit allowed
                         self.congestion.record_exit(old_edge_id as usize);
                         traveler.route_idx += 1;
@@ -1324,7 +1377,26 @@ impl Simulation {
             // Exit the last edge
             self.congestion.exit_edge(last_edge_id as usize);
 
-            // Try to find parking
+            // Check if this is through-traffic (ending on a highway)
+            // Through-traffic agents don't park - they just exit the map
+            let is_through_traffic = self.network.edges
+                .get(last_edge_id as usize)
+                .map(|e| e.road_type == 0)  // Highway
+                .unwrap_or(false);
+
+            if is_through_traffic {
+                // Through-traffic: just complete the trip, no parking needed
+                self.agents.status[agent_idx] = if to_work {
+                    Status::AtWork
+                } else {
+                    Status::AtHome
+                };
+                self.travelers.travelers.swap_remove(ti);
+                self.trips_completed += 1;
+                continue;
+            }
+
+            // Try to find parking (for non-through-traffic)
             if self.parking.try_park(dest_zone) {
                 // Successfully parked
                 self.agents.status[agent_idx] = if to_work {
@@ -1630,6 +1702,7 @@ impl Simulation {
         let hash3 = simple_hash(agent_idx.wrapping_mul(13));
 
         // Find edges in or near this zone to park on
+        // IMPORTANT: Exclude highways (road_type 0) - no parking on highways!
         let mut candidate_edges: Vec<u32> = Vec::new();
 
         // Start with nearby edges from the arrival point
@@ -1637,28 +1710,51 @@ impl Simulation {
             let node = edge.to as usize;
             if node < self.out_edges.len() {
                 for &e in &self.out_edges[node] {
-                    candidate_edges.push(e);
+                    // Only add non-highway edges
+                    if let Some(candidate) = self.network.edges.get(e as usize) {
+                        if candidate.road_type != 0 {
+                            candidate_edges.push(e);
+                        }
+                    }
                 }
             }
             // Also add edges from the 'from' node
             let from_node = edge.from as usize;
             if from_node < self.out_edges.len() {
                 for &e in &self.out_edges[from_node] {
-                    candidate_edges.push(e);
+                    // Only add non-highway edges
+                    if let Some(candidate) = self.network.edges.get(e as usize) {
+                        if candidate.road_type != 0 {
+                            candidate_edges.push(e);
+                        }
+                    }
                 }
             }
         }
 
-        // Add the arrival edge itself
-        candidate_edges.push(near_edge);
+        // Add the arrival edge itself (only if not a highway)
+        if let Some(edge) = self.network.edges.get(near_edge as usize) {
+            if edge.road_type != 0 {
+                candidate_edges.push(near_edge);
+            }
+        }
 
         // Pick an edge based on hash
         let edge_id = if candidate_edges.is_empty() {
+            // Fallback: if all nearby edges are highways, just don't show parked car
+            // This shouldn't happen normally, but handles edge cases
             near_edge
         } else {
             let idx = (hash1 * candidate_edges.len() as f32) as usize;
             candidate_edges[idx.min(candidate_edges.len() - 1)]
         };
+
+        // Skip adding parked vehicle if we're still on a highway (edge case)
+        if let Some(edge) = self.network.edges.get(edge_id as usize) {
+            if edge.road_type == 0 {
+                return; // Don't park on highways
+            }
+        }
 
         // Random position along the edge (avoid very start/end)
         let edge_offset = 0.1 + hash2 * 0.8;

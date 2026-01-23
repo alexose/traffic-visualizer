@@ -23,7 +23,14 @@ from trip_types import TRIP_TYPES, sample_trip_type, get_trip_times
 from trip_types import (
     DEST_RESIDENTIAL, DEST_COMMERCIAL, DEST_RETAIL, DEST_INDUSTRIAL,
     DEST_HEALTHCARE, DEST_EDUCATION, DEST_ENTERTAINMENT, DEST_AIRPORT,
-    DEST_RECREATION, DEST_WORSHIP
+    DEST_RECREATION, DEST_WORSHIP,
+    DEST_EXTERNAL_I5_NORTH, DEST_EXTERNAL_I5_SOUTH, DEST_EXTERNAL_I84_EAST,
+    DEST_EXTERNAL_I205_NORTH, DEST_EXTERNAL_I205_SOUTH,
+    DEST_EXTERNAL_US26_WEST, DEST_EXTERNAL_US26_EAST
+)
+from through_traffic import (
+    load_network_binary, identify_highway_entries, get_entry_node,
+    print_entry_summary
 )
 
 DATA_DIR = Path(__file__).parent.parent / "data"
@@ -46,6 +53,21 @@ DEST_TO_CELL_TYPE = {
     DEST_AIRPORT: None,   # special handling
     DEST_RECREATION: 0,   # parks often near residential
     DEST_WORSHIP: 0,      # churches often near residential
+    # External boundary points (special handling)
+    DEST_EXTERNAL_I5_NORTH: None,
+    DEST_EXTERNAL_I5_SOUTH: None,
+    DEST_EXTERNAL_I84_EAST: None,
+    DEST_EXTERNAL_I205_NORTH: None,
+    DEST_EXTERNAL_I205_SOUTH: None,
+    DEST_EXTERNAL_US26_WEST: None,
+    DEST_EXTERNAL_US26_EAST: None,
+}
+
+# All external destination codes
+EXTERNAL_DEST_CODES = {
+    DEST_EXTERNAL_I5_NORTH, DEST_EXTERNAL_I5_SOUTH, DEST_EXTERNAL_I84_EAST,
+    DEST_EXTERNAL_I205_NORTH, DEST_EXTERNAL_I205_SOUTH,
+    DEST_EXTERNAL_US26_WEST, DEST_EXTERNAL_US26_EAST
 }
 
 # Trip type name to ID for binary encoding
@@ -211,8 +233,19 @@ def get_destination_zone(trip_info, home_zone, zones, zone_capacity, airport_zon
     return rng.choice(num_zones, p=probs)
 
 
-def generate_agents(num_agents: int, zones, cells, node_to_zone, zone_capacity, seed: int = 42):
-    """Generate agent data with diverse trip types."""
+def generate_agents(num_agents: int, zones, cells, node_to_zone, zone_capacity,
+                    boundary_entries=None, seed: int = 42):
+    """Generate agent data with diverse trip types.
+
+    Args:
+        num_agents: Number of agents to generate
+        zones: List of zone dictionaries
+        cells: List of cell dictionaries
+        node_to_zone: Mapping from node ID to zone ID
+        zone_capacity: Dict mapping cell type to zone capacity arrays
+        boundary_entries: Dict mapping external dest codes to BoundaryEntry objects
+        seed: Random seed
+    """
     rng = np.random.default_rng(seed)
 
     num_zones = len(zones)
@@ -220,6 +253,12 @@ def generate_agents(num_agents: int, zones, cells, node_to_zone, zone_capacity, 
     # Find special destinations
     airport_zone = find_airport_zone(zones)
     print(f"Airport zone: {airport_zone} at ({zones[airport_zone]['lon']:.4f}, {zones[airport_zone]['lat']:.4f})")
+
+    # Print boundary entry summary if available
+    if boundary_entries:
+        print(f"\nBoundary entries available for through-traffic:")
+        for code, entry in boundary_entries.items():
+            print(f"  {entry.name}: {len(entry.node_ids)} entry nodes")
 
     # Build cell lists by zone and type
     cells_by_zone_type = {
@@ -273,11 +312,30 @@ def generate_agents(num_agents: int, zones, cells, node_to_zone, zone_capacity, 
         trip_info = TRIP_TYPES[trip_type]
         trip_type_ids[i] = TRIP_TYPE_IDS[trip_type]
 
-        # Handle origin types that aren't residential
         origin_type = trip_info['origin']
-        if origin_type != DEST_RESIDENTIAL:
-            # For non-residential origins (e.g., emergency_response, airport_arrival)
-            # swap home and destination logic
+        dest_type = trip_info['dest']
+
+        # Handle external origins (through-traffic entering the map)
+        if origin_type in EXTERNAL_DEST_CODES:
+            # External origin: get boundary node directly
+            if boundary_entries and origin_type in boundary_entries:
+                entry_node = get_entry_node(origin_type, boundary_entries, rng)
+                if entry_node is not None:
+                    home_nodes[i] = entry_node
+                    # Assign to nearest zone for zone tracking
+                    if entry_node < len(node_to_zone):
+                        home_zones[i] = node_to_zone[entry_node]
+                    else:
+                        home_zones[i] = 0  # fallback
+                else:
+                    # Fallback to random residential zone
+                    home_zones[i] = rng.choice(num_zones, p=res_probs)
+            else:
+                # No boundary entries, fallback
+                home_zones[i] = rng.choice(num_zones, p=res_probs)
+
+        elif origin_type != DEST_RESIDENTIAL:
+            # Other non-residential origins (e.g., emergency_response, airport_arrival)
             origin_cell_type = DEST_TO_CELL_TYPE.get(origin_type, 0)
             if origin_type == DEST_AIRPORT:
                 home_zones[i] = airport_zone
@@ -286,10 +344,16 @@ def generate_agents(num_agents: int, zones, cells, node_to_zone, zone_capacity, 
                 origin_probs = origin_probs / origin_probs.sum()
                 home_zones[i] = rng.choice(num_zones, p=origin_probs)
 
-        # Get destination zone
-        dest_zones[i] = get_destination_zone(
-            trip_info, home_zones[i], zones, zone_capacity, airport_zone, rng
-        )
+        # Handle external destinations (through-traffic leaving the map)
+        if dest_type in EXTERNAL_DEST_CODES:
+            # External destination: will assign boundary node later
+            # For now, use a dummy zone that we'll override with the node
+            dest_zones[i] = 0  # placeholder
+        else:
+            # Get destination zone normally
+            dest_zones[i] = get_destination_zone(
+                trip_info, home_zones[i], zones, zone_capacity, airport_zone, rng
+            )
 
         # Get trip times
         departure_times[i], return_times[i] = get_trip_times(trip_type, rng)
@@ -300,37 +364,59 @@ def generate_agents(num_agents: int, zones, cells, node_to_zone, zone_capacity, 
         trip_type = trip_types[i]
         trip_info = TRIP_TYPES[trip_type]
 
-        # Home node
-        hz = home_zones[i]
         origin_type = trip_info['origin']
-        origin_cell_type = DEST_TO_CELL_TYPE.get(origin_type, 0)
-        if origin_cell_type is None:
-            origin_cell_type = 0
+        dest_type = trip_info['dest']
 
-        origin_cells = cells_by_zone_type.get((hz, origin_cell_type), [])
-        if origin_cells:
-            capacities = np.array([c[2] for c in origin_cells], dtype=np.float64)
-            capacities /= capacities.sum()
-            idx = rng.choice(len(origin_cells), p=capacities)
-            home_nodes[i] = origin_cells[idx][1]
-        else:
-            home_nodes[i] = zones[hz]['node']
+        # Home node
+        # Skip if already assigned (external origins)
+        if home_nodes[i] == 0:
+            hz = home_zones[i]
+            origin_cell_type = DEST_TO_CELL_TYPE.get(origin_type, 0)
+            if origin_cell_type is None:
+                origin_cell_type = 0
+
+            origin_cells = cells_by_zone_type.get((hz, origin_cell_type), [])
+            if origin_cells:
+                capacities = np.array([c[2] for c in origin_cells], dtype=np.float64)
+                capacities /= capacities.sum()
+                idx = rng.choice(len(origin_cells), p=capacities)
+                home_nodes[i] = origin_cells[idx][1]
+            else:
+                home_nodes[i] = zones[hz]['node']
 
         # Destination node
-        dz = dest_zones[i]
-        dest_type = trip_info['dest']
-        dest_cell_type = DEST_TO_CELL_TYPE.get(dest_type, 1)
-        if dest_cell_type is None:
-            dest_cell_type = 1
-
-        dest_cells = cells_by_zone_type.get((dz, dest_cell_type), [])
-        if dest_cells:
-            capacities = np.array([c[2] for c in dest_cells], dtype=np.float64)
-            capacities /= capacities.sum()
-            idx = rng.choice(len(dest_cells), p=capacities)
-            dest_nodes[i] = dest_cells[idx][1]
+        if dest_type in EXTERNAL_DEST_CODES:
+            # External destination: use boundary node
+            if boundary_entries and dest_type in boundary_entries:
+                entry_node = get_entry_node(dest_type, boundary_entries, rng)
+                if entry_node is not None:
+                    dest_nodes[i] = entry_node
+                    # Update dest_zone to match
+                    if entry_node < len(node_to_zone):
+                        dest_zones[i] = node_to_zone[entry_node]
+                else:
+                    # Fallback to zone representative
+                    dz = dest_zones[i]
+                    dest_nodes[i] = zones[dz]['node']
+            else:
+                # No boundary entries, use a far zone
+                dz = dest_zones[i]
+                dest_nodes[i] = zones[dz]['node']
         else:
-            dest_nodes[i] = zones[dz]['node']
+            # Normal destination
+            dz = dest_zones[i]
+            dest_cell_type = DEST_TO_CELL_TYPE.get(dest_type, 1)
+            if dest_cell_type is None:
+                dest_cell_type = 1
+
+            dest_cells = cells_by_zone_type.get((dz, dest_cell_type), [])
+            if dest_cells:
+                capacities = np.array([c[2] for c in dest_cells], dtype=np.float64)
+                capacities /= capacities.sum()
+                idx = rng.choice(len(dest_cells), p=capacities)
+                dest_nodes[i] = dest_cells[idx][1]
+            else:
+                dest_nodes[i] = zones[dz]['node']
 
     return home_zones, dest_zones, home_nodes, dest_nodes, departure_times, return_times, trip_type_ids
 
@@ -372,6 +458,8 @@ def main():
     parser.add_argument('--quick', action='store_true', help='Use quick dataset')
     parser.add_argument('--num-agents', type=int, default=100000, help='Number of agents')
     parser.add_argument('--seed', type=int, default=42, help='Random seed')
+    parser.add_argument('--through-traffic-multiplier', type=float, default=1.0,
+                        help='Multiplier for through-traffic (1.0 = normal, 2.0 = double)')
     args = parser.parse_args()
 
     suffix = "_quick" if args.quick else ""
@@ -384,17 +472,41 @@ def main():
     # Load cells for zone classification and node assignment
     cells = load_cells(quick=args.quick)
 
+    # Load network for boundary entry identification
+    network_path = PROCESSED_DIR / f"network{suffix}.bin"
+    boundary_entries = None
+    if network_path.exists():
+        print(f"\nLoading network for through-traffic boundary identification...")
+        try:
+            nodes, edges = load_network_binary(network_path)
+            boundary_entries = identify_highway_entries(nodes, edges)
+            print_entry_summary(boundary_entries, nodes)
+        except Exception as e:
+            print(f"Warning: Could not load boundary entries: {e}")
+            print("Through-traffic agents will use fallback zones.")
+    else:
+        print(f"Network file not found: {network_path}")
+        print("Through-traffic agents will use fallback zones.")
+
     # Classify zones
     zone_capacity = classify_zones(zones, cells, node_to_zone)
 
-    print(f"Residential zones: {(zone_capacity[0] > 0).sum()}")
+    print(f"\nResidential zones: {(zone_capacity[0] > 0).sum()}")
     print(f"Commercial zones: {(zone_capacity[1] > 0).sum()}")
     print(f"Industrial zones: {(zone_capacity[2] > 0).sum()}")
 
     # Generate agents
     home_zones, dest_zones, home_nodes, dest_nodes, departure_times, return_times, trip_type_ids = generate_agents(
-        args.num_agents, zones, cells, node_to_zone, zone_capacity, args.seed
+        args.num_agents, zones, cells, node_to_zone, zone_capacity,
+        boundary_entries=boundary_entries, seed=args.seed
     )
+
+    # Count through-traffic agents
+    through_traffic_count = sum(1 for tt_id in trip_type_ids
+                                if list(TRIP_TYPES.keys())[tt_id].startswith(('commute_vancouver', 'commute_salem',
+                                    'commute_clackamas', 'commute_east', 'commute_west',
+                                    'through_', 'freight_', 'coast_trip', 'mountain_trip')))
+    print(f"\nThrough-traffic agents: {through_traffic_count} ({through_traffic_count/args.num_agents*100:.1f}%)")
 
     # Save
     output_path = PROCESSED_DIR / f"agents_fast{suffix}.bin"

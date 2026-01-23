@@ -25,6 +25,15 @@ DEST_AIRPORT = 7
 DEST_RECREATION = 8    # parks, gyms
 DEST_WORSHIP = 9       # churches
 
+# External boundary entry points (for through traffic)
+DEST_EXTERNAL_I5_NORTH = 10      # Vancouver, WA
+DEST_EXTERNAL_I5_SOUTH = 11      # Salem, OR
+DEST_EXTERNAL_I84_EAST = 12      # Gresham, Hood River
+DEST_EXTERNAL_I205_NORTH = 13    # Vancouver via I-205
+DEST_EXTERNAL_I205_SOUTH = 14    # Oregon City, Clackamas
+DEST_EXTERNAL_US26_WEST = 15     # Coast, Hillsboro
+DEST_EXTERNAL_US26_EAST = 16     # Mt Hood
+
 TRIP_TYPES = {
     # === WORK TRIPS ===
     'commute_regular': {
@@ -383,6 +392,165 @@ TRIP_TYPES = {
         'dest': DEST_RETAIL,
         'dest_strategy': 'nearest',
         'description': '24-hour store workers'
+    },
+
+    # === THROUGH TRAFFIC - EXTERNAL COMMUTERS ===
+    # These are commuters from outside the simulation area who travel INTO Portland
+
+    # Vancouver, WA commuters (I-5 North)
+    'commute_vancouver_in': {
+        'probability': 0.08,
+        'departure': (450, 45),    # 7:30 AM ± 45 min (peak commute)
+        'return': (1080, 60),      # 6:00 PM ± 60 min
+        'origin': DEST_EXTERNAL_I5_NORTH,
+        'dest': DEST_COMMERCIAL,
+        'dest_strategy': 'weighted_distance',
+        'description': 'Vancouver WA commuters to Portland jobs',
+        'is_through_traffic': True,
+    },
+    'commute_vancouver_early': {
+        'probability': 0.02,
+        'departure': (360, 30),    # 6:00 AM
+        'return': (930, 45),       # 3:30 PM
+        'origin': DEST_EXTERNAL_I5_NORTH,
+        'dest': DEST_COMMERCIAL,
+        'dest_strategy': 'weighted_distance',
+        'description': 'Early Vancouver commuters',
+        'is_through_traffic': True,
+    },
+
+    # Salem/South commuters (I-5 South)
+    'commute_salem_in': {
+        'probability': 0.04,
+        'departure': (420, 45),    # 7:00 AM (leave early for longer drive)
+        'return': (1050, 60),      # 5:30 PM
+        'origin': DEST_EXTERNAL_I5_SOUTH,
+        'dest': DEST_COMMERCIAL,
+        'dest_strategy': 'weighted_distance',
+        'description': 'Salem/South commuters to Portland',
+        'is_through_traffic': True,
+    },
+    'commute_clackamas_in': {
+        'probability': 0.03,
+        'departure': (450, 45),    # 7:30 AM
+        'return': (1050, 60),      # 5:30 PM
+        'origin': DEST_EXTERNAL_I205_SOUTH,
+        'dest': DEST_COMMERCIAL,
+        'dest_strategy': 'weighted_distance',
+        'description': 'Clackamas/Oregon City commuters via I-205',
+        'is_through_traffic': True,
+    },
+
+    # East side commuters (I-84)
+    'commute_east_in': {
+        'probability': 0.03,
+        'departure': (420, 45),    # 7:00 AM
+        'return': (1050, 60),      # 5:30 PM
+        'origin': DEST_EXTERNAL_I84_EAST,
+        'dest': DEST_COMMERCIAL,
+        'dest_strategy': 'weighted_distance',
+        'description': 'Gresham/East county commuters via I-84',
+        'is_through_traffic': True,
+    },
+
+    # West side commuters (US-26)
+    'commute_west_in': {
+        'probability': 0.03,
+        'departure': (450, 45),    # 7:30 AM
+        'return': (1080, 60),      # 6:00 PM
+        'origin': DEST_EXTERNAL_US26_WEST,
+        'dest': DEST_COMMERCIAL,
+        'dest_strategy': 'weighted_distance',
+        'description': 'Hillsboro/West commuters via US-26',
+        'is_through_traffic': True,
+    },
+
+    # === THROUGH TRAFFIC - PASSING THROUGH ===
+    # These are travelers passing completely through Portland
+
+    'through_i5_north_south': {
+        'probability': 0.03,
+        'departure': (480, 180),   # Throughout day, slight morning bias
+        'return': (540, 180),      # ~1 hour trip through
+        'origin': DEST_EXTERNAL_I5_NORTH,
+        'dest': DEST_EXTERNAL_I5_SOUTH,
+        'dest_strategy': 'specific',
+        'description': 'Through traffic: Vancouver to Salem on I-5',
+        'is_through_traffic': True,
+    },
+    'through_i5_south_north': {
+        'probability': 0.03,
+        'departure': (480, 180),   # Throughout day
+        'return': (540, 180),
+        'origin': DEST_EXTERNAL_I5_SOUTH,
+        'dest': DEST_EXTERNAL_I5_NORTH,
+        'dest_strategy': 'specific',
+        'description': 'Through traffic: Salem to Vancouver on I-5',
+        'is_through_traffic': True,
+    },
+    'through_i84_to_i5_south': {
+        'probability': 0.015,
+        'departure': (480, 180),
+        'return': (540, 180),
+        'origin': DEST_EXTERNAL_I84_EAST,
+        'dest': DEST_EXTERNAL_I5_SOUTH,
+        'dest_strategy': 'specific',
+        'description': 'Through traffic: Hood River to Salem via I-84/I-5',
+        'is_through_traffic': True,
+    },
+    'through_us26_to_i5': {
+        'probability': 0.015,
+        'departure': (480, 180),
+        'return': (540, 180),
+        'origin': DEST_EXTERNAL_US26_WEST,
+        'dest': DEST_EXTERNAL_I5_SOUTH,
+        'dest_strategy': 'specific',
+        'description': 'Through traffic: Coast to I-5 South',
+        'is_through_traffic': True,
+    },
+
+    # === FREIGHT / TRUCKING ===
+    'freight_i5_corridor': {
+        'probability': 0.02,
+        'departure': (300, 240),   # Early morning bias
+        'return': (360, 240),
+        'origin': DEST_EXTERNAL_I5_SOUTH,
+        'dest': DEST_EXTERNAL_I5_NORTH,
+        'dest_strategy': 'specific',
+        'description': 'Freight trucks on I-5 corridor',
+        'is_through_traffic': True,
+    },
+    'freight_i84_corridor': {
+        'probability': 0.01,
+        'departure': (360, 180),
+        'return': (420, 180),
+        'origin': DEST_EXTERNAL_I84_EAST,
+        'dest': DEST_INDUSTRIAL,
+        'dest_strategy': 'weighted_distance',
+        'description': 'Freight from east to Portland industrial areas',
+        'is_through_traffic': True,
+    },
+
+    # === WEEKEND/RECREATIONAL THROUGH TRAFFIC ===
+    'coast_trip': {
+        'probability': 0.01,
+        'departure': (540, 60),    # 9:00 AM (weekend morning)
+        'return': (1080, 60),      # 6:00 PM (return evening)
+        'origin': DEST_RESIDENTIAL,
+        'dest': DEST_EXTERNAL_US26_WEST,
+        'dest_strategy': 'specific',
+        'description': 'Portland residents heading to the coast',
+        'is_through_traffic': True,
+    },
+    'mountain_trip': {
+        'probability': 0.008,
+        'departure': (480, 60),    # 8:00 AM
+        'return': (1020, 60),      # 5:00 PM
+        'origin': DEST_RESIDENTIAL,
+        'dest': DEST_EXTERNAL_US26_EAST,
+        'dest_strategy': 'specific',
+        'description': 'Portland residents heading to Mt Hood',
+        'is_through_traffic': True,
     },
 }
 

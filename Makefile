@@ -76,3 +76,16 @@ dev-setup: demo
 # Run with demo data
 dev-demo: demo
 	cd web && npm install && npm run dev
+
+# Generate agents with through-traffic support (uses generate_agents_fast.py)
+# This creates more realistic traffic with external commuters from Vancouver, Salem, etc.
+agents-fast: data/processed/network.bin data/processed/cells.bin data/processed/routes.bin
+	cd pipeline && python generate_agents_fast.py --num-agents 150000
+
+# Quick agents with through-traffic
+agents-fast-quick: data/processed/network_quick.bin
+	cd pipeline && python generate_agents_fast.py --quick --num-agents 50000
+
+# High traffic scenario (more through-traffic for stress testing)
+agents-high-traffic: data/processed/network.bin data/processed/cells.bin data/processed/routes.bin
+	cd pipeline && python generate_agents_fast.py --num-agents 200000
