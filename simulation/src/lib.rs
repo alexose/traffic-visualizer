@@ -164,11 +164,15 @@ struct Zone {
     lat: f32,
 }
 
+const NO_EDGE: u32 = 0xFFFFFFFF;
+
 struct Routes {
     zones: Vec<Zone>,
     node_to_zone: Vec<u16>,
-    route_index: Vec<(u32, u16)>,  // (offset, length) for each zone pair
-    route_data: Vec<u32>,          // flat array of edge IDs
+    predecessor_to_centroid: Vec<u32>,  // first-mile: edge toward zone centroid
+    successor_from_centroid: Vec<u32>,  // last-mile: edge from centroid direction
+    route_index: Vec<(u32, u16)>,       // (offset, length) for each zone pair
+    route_data: Vec<u32>,               // flat array of edge IDs
     num_zones: usize,
 }
 
@@ -177,6 +181,8 @@ impl Routes {
         Routes {
             zones: Vec::new(),
             node_to_zone: Vec::new(),
+            predecessor_to_centroid: Vec::new(),
+            successor_from_centroid: Vec::new(),
             route_index: Vec::new(),
             route_data: Vec::new(),
             num_zones: 0,
@@ -192,7 +198,9 @@ impl Routes {
             return Err("Invalid routes magic".to_string());
         }
 
-        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?; // version
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        let version = u32::from_le_bytes(buf4);
+
         cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
         let num_zones = u32::from_le_bytes(buf4) as usize;
         cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
@@ -222,6 +230,25 @@ impl Routes {
             self.node_to_zone.push(u16::from_le_bytes(buf2));
         }
 
+        // Version 2+: read first/last mile data
+        if version >= 2 {
+            // Predecessor to centroid (first-mile)
+            self.predecessor_to_centroid.clear();
+            self.predecessor_to_centroid.reserve(num_nodes);
+            for _ in 0..num_nodes {
+                cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+                self.predecessor_to_centroid.push(u32::from_le_bytes(buf4));
+            }
+
+            // Successor from centroid (last-mile)
+            self.successor_from_centroid.clear();
+            self.successor_from_centroid.reserve(num_nodes);
+            for _ in 0..num_nodes {
+                cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+                self.successor_from_centroid.push(u32::from_le_bytes(buf4));
+            }
+        }
+
         // Read route index
         self.route_index.clear();
         self.route_index.reserve(num_routes);
@@ -246,7 +273,7 @@ impl Routes {
         Ok(())
     }
 
-    fn get_route(&self, from_zone: u16, to_zone: u16) -> &[u32] {
+    fn get_zone_route(&self, from_zone: u16, to_zone: u16) -> &[u32] {
         let idx = (from_zone as usize) * self.num_zones + (to_zone as usize);
         if idx >= self.route_index.len() {
             return &[];
@@ -258,6 +285,78 @@ impl Routes {
             return &[];
         }
         &self.route_data[start..end]
+    }
+
+    /// Build first-mile path from a node to its zone centroid
+    fn get_first_mile(&self, start_node: u32, edges: &[Edge]) -> Vec<u32> {
+        let mut path = Vec::new();
+        let mut current = start_node as usize;
+
+        // Follow predecessor edges toward centroid (max 1000 to prevent infinite loops)
+        for _ in 0..1000 {
+            if current >= self.predecessor_to_centroid.len() {
+                break;
+            }
+            let edge_id = self.predecessor_to_centroid[current];
+            if edge_id == NO_EDGE {
+                break; // Reached centroid or no path
+            }
+            path.push(edge_id);
+            // Move to the next node (edge.to for predecessor means we go toward centroid)
+            if let Some(edge) = edges.get(edge_id as usize) {
+                current = edge.to as usize;
+            } else {
+                break;
+            }
+        }
+        path
+    }
+
+    /// Build last-mile path from zone centroid to destination node
+    fn get_last_mile(&self, end_node: u32, edges: &[Edge]) -> Vec<u32> {
+        // We need to reconstruct path from centroid to end_node
+        // successor_from_centroid[node] = edge that leads TO this node from centroid direction
+        // So we trace backward from end_node and reverse
+        let mut path = Vec::new();
+        let mut current = end_node as usize;
+
+        for _ in 0..1000 {
+            if current >= self.successor_from_centroid.len() {
+                break;
+            }
+            let edge_id = self.successor_from_centroid[current];
+            if edge_id == NO_EDGE {
+                break; // Reached centroid or no path
+            }
+            path.push(edge_id);
+            // Move backward (edge.from is where we came from)
+            if let Some(edge) = edges.get(edge_id as usize) {
+                current = edge.from as usize;
+            } else {
+                break;
+            }
+        }
+        path.reverse(); // Reverse to get centroid -> end_node order
+        path
+    }
+
+    /// Build complete route: first_mile + zone_route + last_mile
+    fn build_full_route(&self, home_node: u32, work_node: u32, home_zone: u16, work_zone: u16, edges: &[Edge]) -> Vec<u32> {
+        let mut full_route = Vec::new();
+
+        // First mile: home_node -> home_zone centroid
+        let first_mile = self.get_first_mile(home_node, edges);
+        full_route.extend_from_slice(&first_mile);
+
+        // Zone-to-zone route
+        let zone_route = self.get_zone_route(home_zone, work_zone);
+        full_route.extend_from_slice(zone_route);
+
+        // Last mile: work_zone centroid -> work_node
+        let last_mile = self.get_last_mile(work_node, edges);
+        full_route.extend_from_slice(&last_mile);
+
+        full_route
     }
 }
 
@@ -274,15 +373,18 @@ enum Status {
 struct AgentData {
     home_zone: Vec<u16>,
     work_zone: Vec<u16>,
+    home_node: Vec<u32>,
+    work_node: Vec<u32>,
     departure_time: Vec<u16>,
     return_time: Vec<u16>,
     status: Vec<Status>,
 }
 
-// Traveling agent state - minimal!
+// Traveling agent state
 struct Traveler {
     agent_id: u32,
-    route_idx: usize,     // index into route edge list
+    route: Vec<u32>,      // full route (first mile + zone route + last mile)
+    route_idx: usize,     // current index in route
     edge_id: u32,         // current edge
     progress: f32,        // 0-1 along current edge
     to_work: bool,        // direction
@@ -297,6 +399,8 @@ impl AgentData {
         AgentData {
             home_zone: Vec::new(),
             work_zone: Vec::new(),
+            home_node: Vec::new(),
+            work_node: Vec::new(),
             departure_time: Vec::new(),
             return_time: Vec::new(),
             status: Vec::new(),
@@ -314,9 +418,6 @@ impl AgentData {
 
         cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
         let version = u32::from_le_bytes(buf4);
-        if version != 2 {
-            return Err(format!("Expected agents v2, got v{}", version));
-        }
 
         cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
         let num_agents = u32::from_le_bytes(buf4) as usize;
@@ -325,6 +426,10 @@ impl AgentData {
         self.home_zone.reserve(num_agents);
         self.work_zone.clear();
         self.work_zone.reserve(num_agents);
+        self.home_node.clear();
+        self.home_node.reserve(num_agents);
+        self.work_node.clear();
+        self.work_node.reserve(num_agents);
         self.departure_time.clear();
         self.departure_time.reserve(num_agents);
         self.return_time.clear();
@@ -332,13 +437,32 @@ impl AgentData {
         self.status.clear();
         self.status.resize(num_agents, Status::AtHome);
 
-        for _ in 0..num_agents {
-            let mut buf8 = [0u8; 8];
-            cursor.read_exact(&mut buf8).map_err(|e| e.to_string())?;
-            self.home_zone.push(u16::from_le_bytes([buf8[0], buf8[1]]));
-            self.work_zone.push(u16::from_le_bytes([buf8[2], buf8[3]]));
-            self.departure_time.push(u16::from_le_bytes([buf8[4], buf8[5]]));
-            self.return_time.push(u16::from_le_bytes([buf8[6], buf8[7]]));
+        if version == 3 {
+            // Version 3: with node IDs (16 bytes per agent)
+            for _ in 0..num_agents {
+                let mut buf16 = [0u8; 16];
+                cursor.read_exact(&mut buf16).map_err(|e| e.to_string())?;
+                self.home_zone.push(u16::from_le_bytes([buf16[0], buf16[1]]));
+                self.work_zone.push(u16::from_le_bytes([buf16[2], buf16[3]]));
+                self.home_node.push(u32::from_le_bytes([buf16[4], buf16[5], buf16[6], buf16[7]]));
+                self.work_node.push(u32::from_le_bytes([buf16[8], buf16[9], buf16[10], buf16[11]]));
+                self.departure_time.push(u16::from_le_bytes([buf16[12], buf16[13]]));
+                self.return_time.push(u16::from_le_bytes([buf16[14], buf16[15]]));
+            }
+        } else if version == 2 {
+            // Version 2: zone-only (8 bytes per agent) - backwards compatibility
+            for _ in 0..num_agents {
+                let mut buf8 = [0u8; 8];
+                cursor.read_exact(&mut buf8).map_err(|e| e.to_string())?;
+                self.home_zone.push(u16::from_le_bytes([buf8[0], buf8[1]]));
+                self.work_zone.push(u16::from_le_bytes([buf8[2], buf8[3]]));
+                self.home_node.push(0); // No node info
+                self.work_node.push(0);
+                self.departure_time.push(u16::from_le_bytes([buf8[4], buf8[5]]));
+                self.return_time.push(u16::from_le_bytes([buf8[6], buf8[7]]));
+            }
+        } else {
+            return Err(format!("Unsupported agents version: {}", version));
         }
 
         Ok(())
@@ -482,21 +606,12 @@ impl Simulation {
                 if traveler.progress >= 1.0 {
                     traveler.route_idx += 1;
 
-                    // Get route
-                    let agent_idx = traveler.agent_id as usize;
-                    let (from_zone, to_zone) = if traveler.to_work {
-                        (self.agents.home_zone[agent_idx], self.agents.work_zone[agent_idx])
-                    } else {
-                        (self.agents.work_zone[agent_idx], self.agents.home_zone[agent_idx])
-                    };
-                    let route = self.routes.get_route(from_zone, to_zone);
-
-                    if traveler.route_idx >= route.len() {
+                    if traveler.route_idx >= traveler.route.len() {
                         // Trip complete
                         completed.push(ti);
                     } else {
                         // Next edge
-                        traveler.edge_id = route[traveler.route_idx];
+                        traveler.edge_id = traveler.route[traveler.route_idx];
                         traveler.progress = 0.0;
                     }
                 }
@@ -522,13 +637,25 @@ impl Simulation {
     fn start_trip(&mut self, agent_id: u32, to_work: bool) {
         let idx = agent_id as usize;
 
-        let (from_zone, to_zone) = if to_work {
-            (self.agents.home_zone[idx], self.agents.work_zone[idx])
+        let (from_zone, to_zone, from_node, to_node) = if to_work {
+            (
+                self.agents.home_zone[idx],
+                self.agents.work_zone[idx],
+                self.agents.home_node[idx],
+                self.agents.work_node[idx],
+            )
         } else {
-            (self.agents.work_zone[idx], self.agents.home_zone[idx])
+            (
+                self.agents.work_zone[idx],
+                self.agents.home_zone[idx],
+                self.agents.work_node[idx],
+                self.agents.home_node[idx],
+            )
         };
 
-        let route = self.routes.get_route(from_zone, to_zone);
+        // Build full route: first_mile + zone_route + last_mile
+        let route = self.routes.build_full_route(from_node, to_node, from_zone, to_zone, &self.network.edges);
+
         if route.is_empty() {
             return; // No route
         }
@@ -537,6 +664,7 @@ impl Simulation {
 
         self.travelers.travelers.push(Traveler {
             agent_id,
+            route: route.clone(),
             route_idx: 0,
             edge_id: route[0],
             progress: 0.0,
@@ -635,14 +763,8 @@ impl Simulation {
                     speed = edge.speed;
                 }
 
-                let (from_zone, to_zone) = if traveler.to_work {
-                    (self.agents.home_zone[idx], self.agents.work_zone[idx])
-                } else {
-                    (self.agents.work_zone[idx], self.agents.home_zone[idx])
-                };
-                let route = self.routes.get_route(from_zone, to_zone);
-                if !route.is_empty() {
-                    progress = (traveler.route_idx as f32 + traveler.progress) / route.len() as f32;
+                if !traveler.route.is_empty() {
+                    progress = (traveler.route_idx as f32 + traveler.progress) / traveler.route.len() as f32;
                 }
                 break;
             }
