@@ -33,6 +33,7 @@ interface AgentDetails {
 
 interface Simulation {
   load_network(data: Uint8Array): boolean;
+  load_routes(data: Uint8Array): boolean;
   load_cells(data: Uint8Array): boolean;
   load_agents(data: Uint8Array): boolean;
   tick(dt: number): void;
@@ -195,6 +196,7 @@ class App {
     // Mock simulation for development without WASM
     class MockSimulation implements Simulation {
       load_network(): boolean { return true; }
+      load_routes(): boolean { return true; }
       load_cells(): boolean { return true; }
       load_agents(): boolean { return true; }
       tick(): void {}
@@ -267,8 +269,8 @@ class App {
 
     const dataFiles = [
       { name: 'network', path: '/data/network.bin', loader: 'load_network' as const },
-      { name: 'cells', path: '/data/cells.bin', loader: 'load_cells' as const },
-      { name: 'agents', path: '/data/agents.bin', loader: 'load_agents' as const },
+      { name: 'routes', path: '/data/routes.bin', loader: 'load_routes' as const },
+      { name: 'agents', path: '/data/agents_fast.bin', loader: 'load_agents' as const },
     ];
 
     for (let i = 0; i < dataFiles.length; i++) {
