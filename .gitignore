@@ -1,0 +1,35 @@
+# Data files
+data/raw/
+data/processed/*.bin
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+venv/
+.venv/
+*.egg-info/
+
+# Rust
+simulation/target/
+simulation/pkg/
+**/*.rs.bk
+
+# Node / Web
+web/node_modules/
+web/dist/
+web/src/wasm/
+web/public/wasm/
+web/public/data/*.bin
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db

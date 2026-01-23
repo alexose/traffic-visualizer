@@ -1,0 +1,9 @@
+osmium
+pyproj
+shapely>=2.0
+geopandas<1.0
+pandas
+numpy
+requests
+tqdm
+scipy

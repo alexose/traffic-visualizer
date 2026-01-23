@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Portland Traffic Visualizer</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #1a1a2e;
+      color: #eee;
+      overflow: hidden;
+    }
+
+    #app {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+    }
+
+    #canvas-container {
+      flex: 1;
+      position: relative;
+    }
+
+    #map-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    #ui-overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      pointer-events: none;
+    }
+
+    #controls {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      background: rgba(26, 26, 46, 0.9);
+      border-radius: 8px;
+      padding: 16px;
+      pointer-events: auto;
+      min-width: 200px;
+    }
+
+    #controls h2 {
+      font-size: 14px;
+      margin-bottom: 12px;
+      color: #8be9fd;
+    }
+
+    .control-row {
+      display: flex;
+      align-items: center;
+      margin-bottom: 8px;
+      gap: 8px;
+    }
+
+    .control-row label {
+      font-size: 12px;
+      color: #aaa;
+      min-width: 60px;
+    }
+
+    .control-row span {
+      font-size: 12px;
+      color: #fff;
+      font-family: monospace;
+    }
+
+    button {
+      background: #4a4a6a;
+      border: none;
+      color: #fff;
+      padding: 6px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    button:hover {
+      background: #5a5a7a;
+    }
+
+    button:active {
+      background: #3a3a5a;
+    }
+
+    button.active {
+      background: #6272a4;
+    }
+
+    input[type="range"] {
+      flex: 1;
+    }
+
+    #stats {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      background: rgba(26, 26, 46, 0.9);
+      border-radius: 8px;
+      padding: 16px;
+      pointer-events: auto;
+      min-width: 180px;
+    }
+
+    #stats h2 {
+      font-size: 14px;
+      margin-bottom: 12px;
+      color: #8be9fd;
+    }
+
+    .stat-row {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 4px;
+      font-size: 12px;
+    }
+
+    .stat-row label {
+      color: #aaa;
+    }
+
+    .stat-row span {
+      font-family: monospace;
+      color: #50fa7b;
+    }
+
+    #agent-panel {
+      position: absolute;
+      bottom: 16px;
+      left: 16px;
+      background: rgba(26, 26, 46, 0.95);
+      border-radius: 8px;
+      padding: 16px;
+      pointer-events: auto;
+      min-width: 280px;
+      display: none;
+    }
+
+    #agent-panel.visible {
+      display: block;
+    }
+
+    #agent-panel h2 {
+      font-size: 14px;
+      margin-bottom: 12px;
+      color: #ff79c6;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    #agent-panel .close-btn {
+      background: transparent;
+      border: none;
+      color: #aaa;
+      cursor: pointer;
+      font-size: 16px;
+      padding: 0;
+    }
+
+    #agent-panel .close-btn:hover {
+      color: #fff;
+    }
+
+    .agent-info-row {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 4px;
+      font-size: 12px;
+    }
+
+    .agent-info-row label {
+      color: #aaa;
+    }
+
+    .agent-info-row span {
+      font-family: monospace;
+    }
+
+    .status-traveling { color: #f1fa8c; }
+    .status-home { color: #50fa7b; }
+    .status-work { color: #8be9fd; }
+
+    .frustration-low { color: #50fa7b; }
+    .frustration-medium { color: #f1fa8c; }
+    .frustration-high { color: #ff5555; }
+
+    #loading {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      text-align: center;
+    }
+
+    #loading h1 {
+      font-size: 24px;
+      margin-bottom: 16px;
+    }
+
+    #loading-progress {
+      width: 300px;
+      height: 4px;
+      background: #333;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    #loading-progress-bar {
+      height: 100%;
+      background: #8be9fd;
+      width: 0%;
+      transition: width 0.3s ease;
+    }
+
+    #loading-status {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #aaa;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="canvas-container">
+      <canvas id="map-canvas"></canvas>
+
+      <div id="ui-overlay">
+        <!-- Loading screen -->
+        <div id="loading">
+          <h1>Portland Traffic Visualizer</h1>
+          <div id="loading-progress">
+            <div id="loading-progress-bar"></div>
+          </div>
+          <div id="loading-status">Initializing...</div>
+        </div>
+
+        <!-- Controls -->
+        <div id="controls" style="display: none;">
+          <h2>Simulation</h2>
+          <div class="control-row">
+            <button id="play-pause-btn">Pause</button>
+            <button id="reset-btn">Reset</button>
+          </div>
+          <div class="control-row">
+            <label>Speed:</label>
+            <input type="range" id="speed-slider" min="1" max="60" value="10">
+            <span id="speed-value">10x</span>
+          </div>
+          <div class="control-row">
+            <label>Time:</label>
+            <span id="time-display">12:00 AM</span>
+          </div>
+        </div>
+
+        <!-- Stats -->
+        <div id="stats" style="display: none;">
+          <h2>Statistics</h2>
+          <div class="stat-row">
+            <label>Active:</label>
+            <span id="stat-active">0</span>
+          </div>
+          <div class="stat-row">
+            <label>At Home:</label>
+            <span id="stat-home">0</span>
+          </div>
+          <div class="stat-row">
+            <label>At Work:</label>
+            <span id="stat-work">0</span>
+          </div>
+          <div class="stat-row">
+            <label>Traveling:</label>
+            <span id="stat-traveling">0</span>
+          </div>
+          <div class="stat-row">
+            <label>Avg Speed:</label>
+            <span id="stat-speed">0 km/h</span>
+          </div>
+          <div class="stat-row">
+            <label>Frustration:</label>
+            <span id="stat-frustration">0%</span>
+          </div>
+          <div class="stat-row">
+            <label>Trips Done:</label>
+            <span id="stat-trips">0</span>
+          </div>
+        </div>
+
+        <!-- Agent Panel -->
+        <div id="agent-panel">
+          <h2>
+            Agent #<span id="agent-id">0</span>
+            <button class="close-btn" id="close-agent-panel">&times;</button>
+          </h2>
+          <div class="agent-info-row">
+            <label>Status:</label>
+            <span id="agent-status">-</span>
+          </div>
+          <div class="agent-info-row">
+            <label>Progress:</label>
+            <span id="agent-progress">-</span>
+          </div>
+          <div class="agent-info-row">
+            <label>Speed:</label>
+            <span id="agent-speed">-</span>
+          </div>
+          <div class="agent-info-row">
+            <label>Frustration:</label>
+            <span id="agent-frustration">-</span>
+          </div>
+          <div class="agent-info-row">
+            <label>Departure:</label>
+            <span id="agent-departure">-</span>
+          </div>
+          <div class="agent-info-row">
+            <label>Return:</label>
+            <span id="agent-return">-</span>
+          </div>
+          <div class="control-row" style="margin-top: 12px;">
+            <button id="follow-agent-btn">Follow</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
