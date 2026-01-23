@@ -350,6 +350,13 @@
           </div>
           <div class="control-row">
             <label>Roads:</label>
+            <select id="road-color-mode">
+              <option value="road_type">By Type</option>
+              <option value="congestion">Congestion</option>
+            </select>
+          </div>
+          <div class="control-row">
+            <label>Opacity:</label>
             <input type="range" id="road-opacity" min="0" max="100" value="15">
             <span id="road-opacity-value">15%</span>
           </div>
@@ -385,6 +392,19 @@
           <div class="stat-row">
             <label>Trips Done:</label>
             <span id="stat-trips">0</span>
+          </div>
+          <h2 style="margin-top: 16px; padding-top: 12px; border-top: 1px solid #333;">Congestion</h2>
+          <div class="stat-row">
+            <label>Avg Load:</label>
+            <span id="stat-congestion">0%</span>
+          </div>
+          <div class="stat-row">
+            <label>Congested:</label>
+            <span id="stat-congested-edges">0</span>
+          </div>
+          <div class="stat-row">
+            <label>Gridlocked:</label>
+            <span id="stat-gridlocked" style="color: #ff5555;">0</span>
           </div>
         </div>
 

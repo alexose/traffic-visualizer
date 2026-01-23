@@ -1,5 +1,5 @@
 import { Camera } from './camera';
-import { Renderer, ColorMode } from './renderer';
+import { Renderer, ColorMode, RoadColorMode } from './renderer';
 import { UI } from './ui/index';
 
 // WASM module type declarations
@@ -13,6 +13,16 @@ interface SimulationStats {
   avg_speed: number;
   avg_frustration: number;
   trips_completed: number;
+}
+
+interface CongestionStats {
+  avg_congestion: number;
+  congested_edges: number;
+  gridlocked_edges: number;
+  max_congestion: number;
+  max_occupancy: number;
+  active_edges: number;
+  queued_vehicles: number;
 }
 
 interface AgentDetails {
@@ -41,12 +51,14 @@ interface Simulation {
   get_visible_agents(minLon: number, maxLon: number, minLat: number, maxLat: number): Float32Array;
   get_agent_details(id: number): AgentDetails | null;
   get_stats(): SimulationStats;
+  get_congestion_stats(): CongestionStats;
   set_speed(multiplier: number): void;
   pause(): void;
   resume(): void;
   is_paused(): boolean;
   set_time(minutes: number): void;
   get_road_segments(): Float32Array;
+  get_road_segments_with_congestion(): Float32Array;
   num_road_segments(): number;
   find_agent_at(lon: number, lat: number, radius: number): number;
 }
@@ -57,7 +69,7 @@ interface SimulationConstructor {
 
 interface WasmModule {
   Simulation: SimulationConstructor;
-  default: () => Promise<void>;
+  default: () => Promise<unknown>;
 }
 
 class App {
@@ -68,6 +80,9 @@ class App {
   private simulation: Simulation | null = null;
   private lastTime: number = 0;
   private lastLoggedTime: number = -1;
+  private roadColorMode: RoadColorMode = 'road_type';
+  private lastCongestionUpdate: number = 0;
+  private congestionUpdateInterval: number = 1000; // Update congestion visualization every 1 second
 
   constructor() {
     this.canvas = document.getElementById('map-canvas') as HTMLCanvasElement;
@@ -219,6 +234,17 @@ class App {
           trips_completed: 0,
         };
       }
+      get_congestion_stats(): CongestionStats {
+        return {
+          avg_congestion: 0,
+          congested_edges: 0,
+          gridlocked_edges: 0,
+          max_congestion: 0,
+          max_occupancy: 0,
+          active_edges: 0,
+          queued_vehicles: 0,
+        };
+      }
       set_speed(): void {}
       pause(): void {}
       resume(): void {}
@@ -253,6 +279,41 @@ class App {
 
             const roadType = j % 5 === 0 ? 1 : 3;
             segments.push(lon, lat1, lon, lat2, roadType);
+          }
+        }
+
+        return new Float32Array(segments);
+      }
+      get_road_segments_with_congestion(): Float32Array {
+        // Generate demo road segments with mock congestion
+        const segments: number[] = [];
+        const centerLon = -122.67;
+        const centerLat = 45.52;
+
+        const extent = 0.05;
+        const gridSize = 20;
+
+        for (let i = 0; i < gridSize; i++) {
+          for (let j = 0; j < gridSize - 1; j++) {
+            const lon1 = centerLon - extent + (j / (gridSize - 1)) * extent * 2;
+            const lon2 = centerLon - extent + ((j + 1) / (gridSize - 1)) * extent * 2;
+            const lat = centerLat - extent + (i / (gridSize - 1)) * extent * 2;
+
+            const roadType = i % 5 === 0 ? 1 : 3;
+            const congestion = Math.random() * 0.5; // Mock congestion
+            segments.push(lon1, lat, lon2, lat, roadType, congestion);
+          }
+        }
+
+        for (let i = 0; i < gridSize - 1; i++) {
+          for (let j = 0; j < gridSize; j++) {
+            const lon = centerLon - extent + (j / (gridSize - 1)) * extent * 2;
+            const lat1 = centerLat - extent + (i / (gridSize - 1)) * extent * 2;
+            const lat2 = centerLat - extent + ((i + 1) / (gridSize - 1)) * extent * 2;
+
+            const roadType = j % 5 === 0 ? 1 : 3;
+            const congestion = Math.random() * 0.5; // Mock congestion
+            segments.push(lon, lat1, lon, lat2, roadType, congestion);
           }
         }
 
@@ -349,16 +410,17 @@ class App {
       // LOD: limit agents based on zoom level to maintain performance
       const zoom = this.camera.getZoom();
       const maxAgents = zoom < 12 ? 2000 : zoom < 14 ? 10000 : 50000;
-      if (agents.length / 5 > maxAgents) {
-        // Sample every Nth agent
-        const step = Math.ceil(agents.length / 5 / maxAgents) * 5;
-        const sampled = new Float32Array(maxAgents * 5);
-        for (let i = 0, j = 0; i < agents.length && j < sampled.length; i += step, j += 5) {
+      if (agents.length / 6 > maxAgents) {
+        // Sample every Nth agent (now 6 floats per agent)
+        const step = Math.ceil(agents.length / 6 / maxAgents) * 6;
+        const sampled = new Float32Array(maxAgents * 6);
+        for (let i = 0, j = 0; i < agents.length && j < sampled.length; i += step, j += 6) {
           sampled[j] = agents[i];
           sampled[j+1] = agents[i+1];
           sampled[j+2] = agents[i+2];
           sampled[j+3] = agents[i+3];
           sampled[j+4] = agents[i+4];
+          sampled[j+5] = agents[i+5];
         }
         agents = sampled;
       }
@@ -366,14 +428,43 @@ class App {
       // Update renderer
       this.renderer.setAgentData(agents);
 
-      // Update UI stats
+      // Update road congestion data periodically (when in congestion mode)
+      if (this.roadColorMode === 'congestion' && now - this.lastCongestionUpdate > this.congestionUpdateInterval) {
+        this.lastCongestionUpdate = now;
+        const roadSegments = this.simulation.get_road_segments_with_congestion();
+
+        // Debug: check congestion values in the data (log every ~10 seconds)
+        if (Math.floor(now / 10000) !== Math.floor((now - this.congestionUpdateInterval) / 10000)) {
+          let maxCongestionInData = 0;
+          let congestedCount = 0;
+          for (let i = 5; i < roadSegments.length; i += 6) {
+            const c = roadSegments[i];
+            maxCongestionInData = Math.max(maxCongestionInData, c);
+            if (c > 0.5) congestedCount++;
+          }
+          console.log(`[Viz Debug] Road segments: ${roadSegments.length / 6}, MaxCongestion in data: ${(maxCongestionInData * 100).toFixed(0)}%, Congested segments: ${congestedCount}`);
+        }
+
+        this.renderer.setRoadDataWithCongestion(roadSegments);
+      }
+
+      // Update UI stats (including congestion)
       const stats = this.simulation.get_stats();
-      this.ui.updateStats(stats);
+      const congestionStats = this.simulation.get_congestion_stats();
+      this.ui.updateStats(stats, congestionStats);
 
       // Debug: log agent counts periodically
       if (Math.floor(stats.current_time) % 60 === 0 && Math.floor(stats.current_time) !== this.lastLoggedTime) {
         this.lastLoggedTime = Math.floor(stats.current_time);
-        console.log(`Time: ${Math.floor(stats.current_time/60)}:00, Traveling: ${stats.agents_traveling}, Visible: ${agents.length/5}`);
+        console.log(
+          `Time: ${Math.floor(stats.current_time/60)}:00 | ` +
+          `Traveling: ${stats.agents_traveling} | ` +
+          `ActiveEdges: ${congestionStats.active_edges} | ` +
+          `MaxOccupancy: ${congestionStats.max_occupancy} | ` +
+          `MaxCongestion: ${(congestionStats.max_congestion * 100).toFixed(0)}% | ` +
+          `Queued: ${congestionStats.queued_vehicles} | ` +
+          `Gridlocked: ${congestionStats.gridlocked_edges}`
+        );
       }
     }
 
@@ -397,6 +488,26 @@ class App {
     this.renderer.setColorMode(mode);
   }
 
+  setRoadColorMode(mode: RoadColorMode): void {
+    this.roadColorMode = mode;
+    this.renderer.setRoadColorMode(mode);
+
+    // Immediately update road data when switching modes
+    if (this.simulation) {
+      if (mode === 'congestion') {
+        const roadSegments = this.simulation.get_road_segments_with_congestion();
+        this.renderer.setRoadDataWithCongestion(roadSegments);
+      } else {
+        const roadSegments = this.simulation.get_road_segments();
+        this.renderer.setRoadData(roadSegments);
+      }
+    }
+  }
+
+  getRoadColorMode(): RoadColorMode {
+    return this.roadColorMode;
+  }
+
   setRoadOpacity(opacity: number): void {
     this.renderer.setRoadOpacity(opacity);
   }
@@ -406,5 +517,5 @@ class App {
 const app = new App();
 app.start();
 
-export type { SimulationStats, AgentDetails, Simulation, ColorMode };
+export type { SimulationStats, CongestionStats, AgentDetails, Simulation, ColorMode, RoadColorMode };
 export { App };

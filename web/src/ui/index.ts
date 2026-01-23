@@ -2,7 +2,7 @@
  * UI layer for controls, stats, and agent inspection
  */
 
-import type { App, SimulationStats, AgentDetails, ColorMode } from '../main';
+import type { App, SimulationStats, CongestionStats, AgentDetails, ColorMode, RoadColorMode } from '../main';
 
 export class UI {
   private app: App;
@@ -16,6 +16,7 @@ export class UI {
   private speedValue: HTMLElement;
   private timeDisplay: HTMLElement;
   private colorModeSelect: HTMLSelectElement;
+  private roadColorModeSelect: HTMLSelectElement | null;
   private legend: HTMLElement;
   private legendContent: HTMLElement;
   private roadOpacitySlider: HTMLInputElement;
@@ -28,6 +29,9 @@ export class UI {
   private statSpeed: HTMLElement;
   private statFrustration: HTMLElement;
   private statTrips: HTMLElement;
+  private statCongestion: HTMLElement | null;
+  private statCongestedEdges: HTMLElement | null;
+  private statGridlocked: HTMLElement | null;
 
   private agentPanel: HTMLElement;
   private agentIdSpan: HTMLElement;
@@ -63,6 +67,10 @@ export class UI {
     this.statSpeed = document.getElementById('stat-speed')!;
     this.statFrustration = document.getElementById('stat-frustration')!;
     this.statTrips = document.getElementById('stat-trips')!;
+    this.statCongestion = document.getElementById('stat-congestion');
+    this.statCongestedEdges = document.getElementById('stat-congested-edges');
+    this.statGridlocked = document.getElementById('stat-gridlocked');
+    this.roadColorModeSelect = document.getElementById('road-color-mode') as HTMLSelectElement;
 
     this.agentPanel = document.getElementById('agent-panel')!;
     this.agentIdSpan = document.getElementById('agent-id')!;
@@ -111,11 +119,20 @@ export class UI {
     this.colorModeSelect.addEventListener('change', () => {
       const mode = this.colorModeSelect.value as ColorMode;
       this.app.setColorMode(mode);
-      this.updateLegend(mode);
+      this.updateLegend(mode, this.app.getRoadColorMode());
     });
 
+    // Road color mode dropdown
+    if (this.roadColorModeSelect) {
+      this.roadColorModeSelect.addEventListener('change', () => {
+        const mode = this.roadColorModeSelect!.value as RoadColorMode;
+        this.app.setRoadColorMode(mode);
+        this.updateLegend(this.colorModeSelect.value as ColorMode, mode);
+      });
+    }
+
     // Initialize legend
-    this.updateLegend('trip_type');
+    this.updateLegend('trip_type', 'road_type');
 
     // Road opacity slider
     this.roadOpacitySlider.addEventListener('input', () => {
@@ -137,7 +154,7 @@ export class UI {
     });
   }
 
-  updateStats(stats: SimulationStats): void {
+  updateStats(stats: SimulationStats, congestionStats?: CongestionStats): void {
     // Update time display
     this.timeDisplay.textContent = this.formatTime(stats.current_time);
 
@@ -149,6 +166,19 @@ export class UI {
     this.statSpeed.textContent = `${(stats.avg_speed * 3.6).toFixed(1)} km/h`;
     this.statFrustration.textContent = `${(stats.avg_frustration * 100).toFixed(1)}%`;
     this.statTrips.textContent = stats.trips_completed.toLocaleString();
+
+    // Update congestion stats if available
+    if (congestionStats) {
+      if (this.statCongestion) {
+        this.statCongestion.textContent = `${(congestionStats.avg_congestion * 100).toFixed(1)}%`;
+      }
+      if (this.statCongestedEdges) {
+        this.statCongestedEdges.textContent = congestionStats.congested_edges.toLocaleString();
+      }
+      if (this.statGridlocked) {
+        this.statGridlocked.textContent = congestionStats.gridlocked_edges.toLocaleString();
+      }
+    }
 
     // Update selected agent if following
     if (this.selectedAgentId !== null) {
@@ -259,11 +289,15 @@ export class UI {
     this.updateSpeed();
   }
 
-  private updateLegend(mode: ColorMode): void {
+  private updateLegend(mode: ColorMode, roadMode?: RoadColorMode): void {
     this.legend.style.display = 'block';
 
+    let agentLegend = '';
+    let roadLegend = '';
+
+    // Agent color legend
     if (mode === 'trip_type') {
-      this.legendContent.innerHTML = `
+      agentLegend = `
         <div class="legend-section">
           <div class="legend-section-title">Work</div>
           <div class="legend-item"><div class="legend-color" style="background: rgb(77, 128, 255)"></div><span class="legend-label">Commute</span></div>
@@ -308,28 +342,53 @@ export class UI {
         </div>
       `;
     } else if (mode === 'frustration') {
-      this.legendContent.innerHTML = `
-        <div class="legend-item"><div class="legend-color" style="background: rgb(77, 230, 102)"></div><span class="legend-label">Happy (0%)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(166, 217, 77)"></div><span class="legend-label">Content (25%)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 230, 51)"></div><span class="legend-label">Mild (50%)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 153, 51)"></div><span class="legend-label">Annoyed (75%)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 77, 51)"></div><span class="legend-label">Frustrated (100%)</span></div>
+      agentLegend = `
+        <div class="legend-section">
+          <div class="legend-section-title">Agent Frustration</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(77, 230, 102)"></div><span class="legend-label">Happy (0%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(166, 217, 77)"></div><span class="legend-label">Content (25%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 230, 51)"></div><span class="legend-label">Mild (50%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 153, 51)"></div><span class="legend-label">Annoyed (75%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(230, 77, 51)"></div><span class="legend-label">Frustrated (100%)</span></div>
+        </div>
       `;
     } else if (mode === 'speed') {
-      this.legendContent.innerHTML = `
-        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 51, 51)"></div><span class="legend-label">Stopped (0 km/h)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 128, 51)"></div><span class="legend-label">Slow (30 km/h)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 204, 51)"></div><span class="legend-label">Medium (60 km/h)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(128, 230, 51)"></div><span class="legend-label">Fast (90 km/h)</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(51, 230, 77)"></div><span class="legend-label">Highway (108+ km/h)</span></div>
+      agentLegend = `
+        <div class="legend-section">
+          <div class="legend-section-title">Agent Speed</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(230, 51, 51)"></div><span class="legend-label">Stopped (0 km/h)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(230, 128, 51)"></div><span class="legend-label">Slow (30 km/h)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(230, 204, 51)"></div><span class="legend-label">Medium (60 km/h)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(128, 230, 51)"></div><span class="legend-label">Fast (90 km/h)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(51, 230, 77)"></div><span class="legend-label">Highway (108+ km/h)</span></div>
+        </div>
       `;
     } else if (mode === 'direction') {
-      this.legendContent.innerHTML = `
-        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 128, 128)"></div><span class="legend-label">North</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 255, 128)"></div><span class="legend-label">East</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(128, 255, 128)"></div><span class="legend-label">South</span></div>
-        <div class="legend-item"><div class="legend-color" style="background: rgb(128, 128, 255)"></div><span class="legend-label">West</span></div>
+      agentLegend = `
+        <div class="legend-section">
+          <div class="legend-section-title">Agent Direction</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 128, 128)"></div><span class="legend-label">North</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 255, 128)"></div><span class="legend-label">East</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(128, 255, 128)"></div><span class="legend-label">South</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(128, 128, 255)"></div><span class="legend-label">West</span></div>
+        </div>
       `;
     }
+
+    // Road color legend
+    if (roadMode === 'congestion') {
+      roadLegend = `
+        <div class="legend-section">
+          <div class="legend-section-title">Road Congestion</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(51, 204, 77)"></div><span class="legend-label">Free flow (0%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(230, 230, 51)"></div><span class="legend-label">Light (50%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 153, 26)"></div><span class="legend-label">Moderate (80%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(230, 51, 51)"></div><span class="legend-label">Heavy (100%)</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(128, 0, 0)"></div><span class="legend-label">Gridlock (150%+)</span></div>
+        </div>
+      `;
+    }
+
+    this.legendContent.innerHTML = agentLegend + roadLegend;
   }
 }

@@ -7,6 +7,9 @@ import { Camera } from './camera';
 // Color modes for agent rendering
 export type ColorMode = 'trip_type' | 'frustration' | 'speed' | 'direction';
 
+// Color modes for road rendering
+export type RoadColorMode = 'road_type' | 'congestion';
+
 // Vertex shader for roads
 const ROAD_VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -15,12 +18,15 @@ uniform mat4 u_viewProjection;
 
 in vec2 a_position;
 in float a_roadType;
+in float a_congestion;
 
 out float v_roadType;
+out float v_congestion;
 
 void main() {
   gl_Position = u_viewProjection * vec4(a_position, 0.0, 1.0);
   v_roadType = a_roadType;
+  v_congestion = a_congestion;
 }
 `;
 
@@ -29,21 +35,47 @@ const ROAD_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 uniform float u_roadOpacity;
+uniform int u_roadColorMode;  // 0=road_type, 1=congestion
 
 in float v_roadType;
+in float v_congestion;
 out vec4 fragColor;
 
 void main() {
-  // Color by road type
   vec3 color;
-  if (v_roadType < 0.5) {
-    color = vec3(1.0, 0.8, 0.3);      // Highway - yellow
-  } else if (v_roadType < 1.5) {
-    color = vec3(0.8, 0.8, 0.8);      // Arterial - light gray
-  } else if (v_roadType < 2.5) {
-    color = vec3(0.5, 0.5, 0.5);      // Collector - gray
+
+  if (u_roadColorMode == 1) {
+    // Congestion coloring: green -> yellow -> orange -> red
+    float c = clamp(v_congestion, 0.0, 1.5);
+
+    if (c < 0.5) {
+      // Green (free flow) to yellow
+      color = mix(vec3(0.2, 0.8, 0.3), vec3(0.9, 0.9, 0.2), c * 2.0);
+    } else if (c < 0.8) {
+      // Yellow to orange
+      color = mix(vec3(0.9, 0.9, 0.2), vec3(1.0, 0.6, 0.1), (c - 0.5) / 0.3);
+    } else if (c < 1.0) {
+      // Orange to red
+      color = mix(vec3(1.0, 0.6, 0.1), vec3(0.9, 0.2, 0.2), (c - 0.8) / 0.2);
+    } else {
+      // Gridlock: dark red
+      color = mix(vec3(0.9, 0.2, 0.2), vec3(0.5, 0.0, 0.0), min((c - 1.0) / 0.5, 1.0));
+    }
+
+    // Make roads with no traffic dimmer
+    float brightness = c > 0.01 ? 1.0 : 0.3;
+    color *= brightness;
   } else {
-    color = vec3(0.3, 0.3, 0.35);     // Local - dark gray
+    // Color by road type (default)
+    if (v_roadType < 0.5) {
+      color = vec3(1.0, 0.8, 0.3);      // Highway - yellow
+    } else if (v_roadType < 1.5) {
+      color = vec3(0.8, 0.8, 0.8);      // Arterial - light gray
+    } else if (v_roadType < 2.5) {
+      color = vec3(0.5, 0.5, 0.5);      // Collector - gray
+    } else {
+      color = vec3(0.3, 0.3, 0.35);     // Local - dark gray
+    }
   }
 
   fragColor = vec4(color, u_roadOpacity);
@@ -241,6 +273,7 @@ interface ShaderProgram {
 export class Renderer {
   private gl: WebGL2RenderingContext;
   private colorMode: ColorMode = 'trip_type';
+  private roadColorMode: RoadColorMode = 'road_type';
   private roadOpacity: number = 0.15;
 
   // Shaders
@@ -278,8 +311,8 @@ export class Renderer {
 
   private initShaders(): void {
     this.roadProgram = this.createProgram(ROAD_VERTEX_SHADER, ROAD_FRAGMENT_SHADER, {
-      attributes: ['a_position', 'a_roadType'],
-      uniforms: ['u_viewProjection', 'u_roadOpacity'],
+      attributes: ['a_position', 'a_roadType', 'a_congestion'],
+      uniforms: ['u_viewProjection', 'u_roadOpacity', 'u_roadColorMode'],
     });
 
     this.agentProgram = this.createProgram(AGENT_VERTEX_SHADER, AGENT_FRAGMENT_SHADER, {
@@ -369,6 +402,14 @@ export class Renderer {
     return this.colorMode;
   }
 
+  setRoadColorMode(mode: RoadColorMode): void {
+    this.roadColorMode = mode;
+  }
+
+  getRoadColorMode(): RoadColorMode {
+    return this.roadColorMode;
+  }
+
   setRoadOpacity(opacity: number): void {
     this.roadOpacity = opacity;
   }
@@ -378,19 +419,17 @@ export class Renderer {
   }
 
   /**
-   * Set road segment data
+   * Set road segment data (without congestion)
    * Format: [from_lon, from_lat, to_lon, to_lat, road_type, ...]
    */
   setRoadData(segments: Float32Array): void {
-    const gl = this.gl;
-
     console.log('setRoadData called with', segments.length, 'values');
 
     // Convert segments to line vertices
     // Input: [from_lon, from_lat, to_lon, to_lat, road_type, ...]
-    // Output: [lon, lat, road_type, lon, lat, road_type, ...]
+    // Output: [lon, lat, road_type, congestion, lon, lat, road_type, congestion, ...]
     const vertexCount = (segments.length / 5) * 2;
-    const vertices = new Float32Array(vertexCount * 3);
+    const vertices = new Float32Array(vertexCount * 4);
     console.log('Creating', vertexCount, 'vertices');
 
     let vi = 0;
@@ -405,25 +444,77 @@ export class Renderer {
       vertices[vi++] = fromLon;
       vertices[vi++] = fromLat;
       vertices[vi++] = roadType;
+      vertices[vi++] = 0.0; // congestion placeholder
 
       // End vertex
       vertices[vi++] = toLon;
       vertices[vi++] = toLat;
       vertices[vi++] = roadType;
+      vertices[vi++] = 0.0; // congestion placeholder
     }
+
+    this.uploadRoadVertices(vertices, vertexCount);
+  }
+
+  /**
+   * Set road segment data with congestion
+   * Format: [from_lon, from_lat, to_lon, to_lat, road_type, congestion_ratio, ...]
+   */
+  setRoadDataWithCongestion(segments: Float32Array): void {
+    // Convert segments to line vertices
+    // Input: [from_lon, from_lat, to_lon, to_lat, road_type, congestion_ratio, ...]
+    // Output: [lon, lat, road_type, congestion, lon, lat, road_type, congestion, ...]
+    const vertexCount = (segments.length / 6) * 2;
+    const vertices = new Float32Array(vertexCount * 4);
+
+    let vi = 0;
+    for (let i = 0; i < segments.length; i += 6) {
+      const fromLon = segments[i];
+      const fromLat = segments[i + 1];
+      const toLon = segments[i + 2];
+      const toLat = segments[i + 3];
+      const roadType = segments[i + 4];
+      const congestion = segments[i + 5];
+
+      // Start vertex
+      vertices[vi++] = fromLon;
+      vertices[vi++] = fromLat;
+      vertices[vi++] = roadType;
+      vertices[vi++] = congestion;
+
+      // End vertex
+      vertices[vi++] = toLon;
+      vertices[vi++] = toLat;
+      vertices[vi++] = roadType;
+      vertices[vi++] = congestion;
+    }
+
+    this.uploadRoadVertices(vertices, vertexCount);
+  }
+
+  private uploadRoadVertices(vertices: Float32Array, vertexCount: number): void {
+    const gl = this.gl;
 
     gl.bindVertexArray(this.roadVAO);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.roadVertexBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
 
     if (this.roadProgram) {
-      // Position
+      const stride = 16; // 4 floats * 4 bytes
+
+      // Position (lon, lat)
       gl.enableVertexAttribArray(this.roadProgram.attributes.a_position);
-      gl.vertexAttribPointer(this.roadProgram.attributes.a_position, 2, gl.FLOAT, false, 12, 0);
+      gl.vertexAttribPointer(this.roadProgram.attributes.a_position, 2, gl.FLOAT, false, stride, 0);
 
       // Road type
       gl.enableVertexAttribArray(this.roadProgram.attributes.a_roadType);
-      gl.vertexAttribPointer(this.roadProgram.attributes.a_roadType, 1, gl.FLOAT, false, 12, 8);
+      gl.vertexAttribPointer(this.roadProgram.attributes.a_roadType, 1, gl.FLOAT, false, stride, 8);
+
+      // Congestion
+      if (this.roadProgram.attributes.a_congestion >= 0) {
+        gl.enableVertexAttribArray(this.roadProgram.attributes.a_congestion);
+        gl.vertexAttribPointer(this.roadProgram.attributes.a_congestion, 1, gl.FLOAT, false, stride, 12);
+      }
     }
 
     gl.bindVertexArray(null);
@@ -504,6 +595,10 @@ export class Renderer {
       gl.useProgram(this.roadProgram.program);
       gl.uniformMatrix4fv(this.roadProgram.uniforms.u_viewProjection, false, viewProjection);
       gl.uniform1f(this.roadProgram.uniforms.u_roadOpacity, this.roadOpacity);
+
+      // Set road color mode
+      const roadColorModeInt = this.roadColorMode === 'congestion' ? 1 : 0;
+      gl.uniform1i(this.roadProgram.uniforms.u_roadColorMode, roadColorModeInt);
 
       gl.bindVertexArray(this.roadVAO);
 
