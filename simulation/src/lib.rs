@@ -49,6 +49,7 @@ pub struct SimulationStats {
 pub struct AgentDetails {
     pub id: u32,
     pub status: String,
+    pub trip_type: String,
     pub home_lon: f32,
     pub home_lat: f32,
     pub work_lon: f32,
@@ -60,6 +61,85 @@ pub struct AgentDetails {
     pub frustration: f32,
     pub departure_time: u16,
     pub return_time: u16,
+}
+
+/// Convert trip type ID to human-readable name
+fn trip_type_name(id: u8) -> &'static str {
+    match id {
+        0 => "Commute",
+        1 => "Early Commute",
+        2 => "Construction",
+        3 => "Morning Shift",
+        4 => "Evening Shift",
+        5 => "Night Shift",
+        6 => "Healthcare Appt",
+        7 => "Healthcare Worker",
+        8 => "Emergency",
+        9 => "School Dropoff",
+        10 => "School Pickup",
+        11 => "Grocery",
+        12 => "Errands",
+        13 => "Morning Gym",
+        14 => "Evening Gym",
+        15 => "Park/Recreation",
+        16 => "Dinner Out",
+        17 => "Nightlife",
+        18 => "Late Night Return",
+        19 => "Airport Departure",
+        20 => "Airport Arrival",
+        21 => "Delivery",
+        22 => "Food Delivery (Lunch)",
+        23 => "Food Delivery (Dinner)",
+        24 => "Police Patrol",
+        25 => "Church",
+        26 => "Social Visit",
+        27 => "Coffee Run",
+        28 => "Overnight Trucking",
+        29 => "Red-Eye Arrival",
+        30 => "Bar Worker",
+        31 => "Night Nurse (Home)",
+        32 => "Night Nurse (Work)",
+        33 => "Late Night Uber",
+        34 => "Early Baker",
+        35 => "Newspaper Delivery",
+        36 => "24hr Store",
+        _ => "Unknown",
+    }
+}
+
+/// Get destination name based on trip type
+fn trip_destination(id: u8) -> &'static str {
+    match id {
+        0..=5 => "Work",
+        6 => "Doctor",
+        7 => "Hospital",
+        8 => "Emergency",
+        9 | 10 => "School",
+        11 => "Grocery Store",
+        12 => "Errands",
+        13 | 14 => "Gym",
+        15 => "Park",
+        16 => "Restaurant",
+        17 => "Bar/Club",
+        18 => "Home",
+        19 => "Airport",
+        20 => "Home",
+        21..=23 => "Delivery",
+        24 => "Patrol",
+        25 => "Church",
+        26 => "Friend's Place",
+        27 => "Coffee Shop",
+        28 => "Warehouse",
+        29 => "Home",
+        30 => "Home",
+        31 => "Home",
+        32 => "Hospital",
+        33 => "Home",
+        34 => "Bakery",
+        35 => "Route",
+        36 => "Store",
+        _ => "Destination",
+    }
 }
 
 // ============ Network Data ============
@@ -372,11 +452,12 @@ enum Status {
 
 struct AgentData {
     home_zone: Vec<u16>,
-    work_zone: Vec<u16>,
+    work_zone: Vec<u16>,  // now "dest_zone" conceptually
     home_node: Vec<u32>,
-    work_node: Vec<u32>,
+    work_node: Vec<u32>,  // now "dest_node" conceptually
     departure_time: Vec<u16>,
     return_time: Vec<u16>,
+    trip_type: Vec<u8>,   // trip type ID (optional, for future use)
     status: Vec<Status>,
 }
 
@@ -403,6 +484,7 @@ impl AgentData {
             work_node: Vec::new(),
             departure_time: Vec::new(),
             return_time: Vec::new(),
+            trip_type: Vec::new(),
             status: Vec::new(),
         }
     }
@@ -434,10 +516,25 @@ impl AgentData {
         self.departure_time.reserve(num_agents);
         self.return_time.clear();
         self.return_time.reserve(num_agents);
+        self.trip_type.clear();
+        self.trip_type.reserve(num_agents);
         self.status.clear();
         self.status.resize(num_agents, Status::AtHome);
 
-        if version == 3 {
+        if version == 4 {
+            // Version 4: with trip types (17 bytes per agent)
+            for _ in 0..num_agents {
+                let mut buf17 = [0u8; 17];
+                cursor.read_exact(&mut buf17).map_err(|e| e.to_string())?;
+                self.home_zone.push(u16::from_le_bytes([buf17[0], buf17[1]]));
+                self.work_zone.push(u16::from_le_bytes([buf17[2], buf17[3]]));
+                self.home_node.push(u32::from_le_bytes([buf17[4], buf17[5], buf17[6], buf17[7]]));
+                self.work_node.push(u32::from_le_bytes([buf17[8], buf17[9], buf17[10], buf17[11]]));
+                self.departure_time.push(u16::from_le_bytes([buf17[12], buf17[13]]));
+                self.return_time.push(u16::from_le_bytes([buf17[14], buf17[15]]));
+                self.trip_type.push(buf17[16]);
+            }
+        } else if version == 3 {
             // Version 3: with node IDs (16 bytes per agent)
             for _ in 0..num_agents {
                 let mut buf16 = [0u8; 16];
@@ -448,6 +545,7 @@ impl AgentData {
                 self.work_node.push(u32::from_le_bytes([buf16[8], buf16[9], buf16[10], buf16[11]]));
                 self.departure_time.push(u16::from_le_bytes([buf16[12], buf16[13]]));
                 self.return_time.push(u16::from_le_bytes([buf16[14], buf16[15]]));
+                self.trip_type.push(0); // Default trip type
             }
         } else if version == 2 {
             // Version 2: zone-only (8 bytes per agent) - backwards compatibility
@@ -460,6 +558,7 @@ impl AgentData {
                 self.work_node.push(0);
                 self.departure_time.push(u16::from_le_bytes([buf8[4], buf8[5]]));
                 self.return_time.push(u16::from_le_bytes([buf8[6], buf8[7]]));
+                self.trip_type.push(0); // Default trip type
             }
         } else {
             return Err(format!("Unsupported agents version: {}", version));
@@ -674,18 +773,23 @@ impl Simulation {
 
     #[wasm_bindgen]
     pub fn get_visible_agents(&self, min_lon: f32, max_lon: f32, min_lat: f32, max_lat: f32) -> Vec<f32> {
-        let mut result = Vec::with_capacity(self.travelers.travelers.len() * 5);
+        // Returns 6 floats per agent: [lon, lat, heading, speed, frustration, trip_type]
+        let mut result = Vec::with_capacity(self.travelers.travelers.len() * 6);
 
         for traveler in &self.travelers.travelers {
             if let Some((lon, lat, heading)) = self.network.interpolate(traveler.edge_id, traveler.progress) {
                 // Bounds check
                 if lon >= min_lon && lon <= max_lon && lat >= min_lat && lat <= max_lat {
                     let edge = &self.network.edges[traveler.edge_id as usize];
+                    let trip_type = self.agents.trip_type.get(traveler.agent_id as usize)
+                        .copied()
+                        .unwrap_or(0) as f32;
                     result.push(lon);
                     result.push(lat);
                     result.push(heading);
                     result.push(edge.speed);
                     result.push(0.0); // frustration placeholder
+                    result.push(trip_type);
                 }
             }
         }
@@ -770,16 +874,20 @@ impl Simulation {
             }
         }
 
+        let trip_type_id = self.agents.trip_type.get(idx).copied().unwrap_or(0);
+        let destination = trip_destination(trip_type_id);
+
         let status = match self.agents.status[idx] {
-            Status::AtHome => "At Home",
-            Status::ToWork => "Traveling to Work",
-            Status::AtWork => "At Work",
-            Status::ToHome => "Traveling Home",
+            Status::AtHome => "At Home".to_string(),
+            Status::ToWork => format!("Traveling to {}", destination),
+            Status::AtWork => format!("At {}", destination),
+            Status::ToHome => "Traveling Home".to_string(),
         };
 
         let details = AgentDetails {
             id,
-            status: status.to_string(),
+            status,
+            trip_type: trip_type_name(trip_type_id).to_string(),
             home_lon,
             home_lat,
             work_lon,

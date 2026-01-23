@@ -1,8 +1,11 @@
 /**
- * WebGL2 renderer for roads and agents
+ * WebGL2 renderer for roads and agents with color mode support
  */
 
 import { Camera } from './camera';
+
+// Color modes for agent rendering
+export type ColorMode = 'trip_type' | 'frustration' | 'speed' | 'direction';
 
 // Vertex shader for roads
 const ROAD_VERTEX_SHADER = `#version 300 es
@@ -57,12 +60,15 @@ in vec2 a_position;       // lon, lat
 in float a_heading;
 in float a_speed;
 in float a_frustration;
+in float a_tripType;
 
 // Quad vertices
 in vec2 a_vertex;
 
 out float v_frustration;
 out float v_speed;
+out float v_tripType;
+out float v_heading;
 
 void main() {
   // Rotate quad by heading
@@ -80,28 +86,145 @@ void main() {
 
   v_frustration = a_frustration;
   v_speed = a_speed;
+  v_tripType = a_tripType;
+  v_heading = a_heading;
 }
 `;
 
-// Fragment shader for agents
+// Fragment shader for agents with color modes
 const AGENT_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
+uniform int u_colorMode;  // 0=trip_type, 1=frustration, 2=speed, 3=direction
+
 in float v_frustration;
 in float v_speed;
+in float v_tripType;
+in float v_heading;
 
 out vec4 fragColor;
 
+// Trip type colors - grouped by category with consistent hues
+vec3 getTripTypeColor(float tripType) {
+  int t = int(tripType);
+
+  // Work trips (0-5): Blue hue (0.6)
+  if (t <= 5) {
+    if (t == 0) return vec3(0.3, 0.5, 1.0);      // commute_regular - bright
+    if (t == 1) return vec3(0.4, 0.6, 1.0);      // commute_early - lighter
+    if (t == 2) return vec3(0.2, 0.35, 0.7);     // construction_worker - darker
+    if (t == 3) return vec3(0.35, 0.5, 0.9);     // shift_worker_morning
+    if (t == 4) return vec3(0.25, 0.4, 0.8);     // shift_worker_evening
+    return vec3(0.15, 0.25, 0.5);                 // shift_worker_night - darkest
+  }
+
+  // Healthcare (6-8): Red hue (0.0)
+  if (t <= 8) {
+    if (t == 6) return vec3(1.0, 0.5, 0.5);      // healthcare_appointment - light
+    if (t == 7) return vec3(0.9, 0.35, 0.35);    // healthcare_worker - medium
+    return vec3(1.0, 0.15, 0.15);                 // emergency_response - bright/saturated
+  }
+
+  // Education (9-10): Yellow hue (0.15)
+  if (t <= 10) {
+    if (t == 9) return vec3(1.0, 0.85, 0.2);     // school_dropoff - bright
+    return vec3(0.9, 0.75, 0.3);                  // school_pickup - slightly darker
+  }
+
+  // Shopping (11-12): Orange hue (0.08)
+  if (t <= 12) {
+    if (t == 11) return vec3(1.0, 0.6, 0.2);     // grocery_trip - bright
+    return vec3(0.9, 0.5, 0.25);                  // midday_errands - slightly darker
+  }
+
+  // Recreation (13-15): Green hue (0.35)
+  if (t <= 15) {
+    if (t == 13) return vec3(0.3, 0.9, 0.4);     // gym_morning - bright
+    if (t == 14) return vec3(0.25, 0.8, 0.35);   // gym_evening - medium
+    return vec3(0.2, 0.7, 0.3);                   // park_recreation - slightly darker
+  }
+
+  // Entertainment (16-18): Purple hue (0.8)
+  if (t <= 18) {
+    if (t == 16) return vec3(0.75, 0.45, 0.95);  // dinner_out - light
+    if (t == 17) return vec3(0.65, 0.3, 0.85);   // nightlife - medium
+    return vec3(0.5, 0.2, 0.7);                   // late_night_return - darker
+  }
+
+  // Airport (19-20): Cyan hue (0.5)
+  if (t <= 20) {
+    if (t == 19) return vec3(0.2, 0.9, 0.9);     // airport_departure - bright
+    return vec3(0.15, 0.75, 0.8);                 // airport_arrival - slightly darker
+  }
+
+  // Delivery (21-23): Orange-brown hue (0.1)
+  if (t <= 23) {
+    if (t == 21) return vec3(0.85, 0.6, 0.3);    // delivery_driver - light
+    if (t == 22) return vec3(0.75, 0.5, 0.25);   // food_delivery_lunch - medium
+    return vec3(0.65, 0.4, 0.2);                  // food_delivery_dinner - darker
+  }
+
+  // Police (24): Navy blue
+  if (t == 24) return vec3(0.1, 0.2, 0.6);
+
+  // Worship (25): Soft gold
+  if (t == 25) return vec3(0.95, 0.9, 0.7);
+
+  // Social (26): Warm pink
+  if (t == 26) return vec3(1.0, 0.55, 0.65);
+
+  // Coffee (27): Brown
+  if (t == 27) return vec3(0.55, 0.35, 0.2);
+
+  // Overnight trips (28-36): Indigo/violet hue (0.75)
+  if (t <= 36) {
+    if (t == 28) return vec3(0.4, 0.3, 0.7);     // overnight_trucking
+    if (t == 29) return vec3(0.5, 0.4, 0.8);     // red_eye_arrival
+    if (t == 30) return vec3(0.45, 0.35, 0.75);  // bar_worker_home
+    if (t == 31) return vec3(0.55, 0.45, 0.85);  // night_nurse_shift
+    if (t == 32) return vec3(0.5, 0.4, 0.8);     // night_nurse_start
+    if (t == 33) return vec3(0.6, 0.5, 0.9);     // late_night_uber
+    if (t == 34) return vec3(0.35, 0.25, 0.6);   // early_baker
+    if (t == 35) return vec3(0.3, 0.2, 0.55);    // newspaper_delivery
+    return vec3(0.45, 0.35, 0.7);                 // 24hr_store_shift
+  }
+
+  // Default
+  return vec3(0.5, 0.5, 0.5);
+}
+
 void main() {
-  // Color gradient from green (happy) to red (frustrated)
-  vec3 happyColor = vec3(0.3, 0.9, 0.4);
-  vec3 frustratedColor = vec3(0.9, 0.3, 0.2);
+  vec3 color;
 
-  float t = clamp(v_frustration * 2.0, 0.0, 1.0);
-  vec3 color = mix(happyColor, frustratedColor, t);
+  if (u_colorMode == 0) {
+    // Trip type coloring
+    color = getTripTypeColor(v_tripType);
+  } else if (u_colorMode == 1) {
+    // Frustration coloring (green -> yellow -> red)
+    vec3 happyColor = vec3(0.3, 0.9, 0.4);
+    vec3 midColor = vec3(1.0, 0.9, 0.2);
+    vec3 frustratedColor = vec3(0.9, 0.3, 0.2);
 
-  // Brighten if moving fast
-  color += vec3(0.1) * clamp(v_speed / 30.0, 0.0, 1.0);
+    float t = clamp(v_frustration * 2.0, 0.0, 1.0);
+    if (t < 0.5) {
+      color = mix(happyColor, midColor, t * 2.0);
+    } else {
+      color = mix(midColor, frustratedColor, (t - 0.5) * 2.0);
+    }
+  } else if (u_colorMode == 2) {
+    // Speed coloring (red = slow, green = fast)
+    float speedNorm = clamp(v_speed / 30.0, 0.0, 1.0);  // 30 m/s = ~108 km/h
+    vec3 slowColor = vec3(0.9, 0.2, 0.2);
+    vec3 fastColor = vec3(0.2, 0.9, 0.3);
+    color = mix(slowColor, fastColor, speedNorm);
+  } else {
+    // Direction coloring (heading to hue)
+    float hue = mod(v_heading / 6.283 + 0.5, 1.0);  // normalize heading to 0-1
+    // HSV to RGB conversion
+    vec3 c = vec3(hue * 6.0, 1.0, 1.0);
+    vec3 rgb = clamp(abs(mod(c.x + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    color = mix(vec3(1.0), rgb, 0.8);
+  }
 
   fragColor = vec4(color, 0.9);
 }
@@ -115,6 +238,7 @@ interface ShaderProgram {
 
 export class Renderer {
   private gl: WebGL2RenderingContext;
+  private colorMode: ColorMode = 'trip_type';
 
   // Shaders
   private roadProgram: ShaderProgram | null = null;
@@ -156,8 +280,8 @@ export class Renderer {
     });
 
     this.agentProgram = this.createProgram(AGENT_VERTEX_SHADER, AGENT_FRAGMENT_SHADER, {
-      attributes: ['a_position', 'a_heading', 'a_speed', 'a_frustration', 'a_vertex'],
-      uniforms: ['u_viewProjection', 'u_agentSize'],
+      attributes: ['a_position', 'a_heading', 'a_speed', 'a_frustration', 'a_tripType', 'a_vertex'],
+      uniforms: ['u_viewProjection', 'u_agentSize', 'u_colorMode'],
     });
   }
 
@@ -234,6 +358,14 @@ export class Renderer {
     gl.bufferData(gl.ARRAY_BUFFER, quadVertices, gl.STATIC_DRAW);
   }
 
+  setColorMode(mode: ColorMode): void {
+    this.colorMode = mode;
+  }
+
+  getColorMode(): ColorMode {
+    return this.colorMode;
+  }
+
   resize(width: number, height: number, dpr: number): void {
     this.gl.viewport(0, 0, width * dpr, height * dpr);
   }
@@ -294,12 +426,12 @@ export class Renderer {
 
   /**
    * Set agent data for rendering
-   * Format: [lon, lat, heading, speed, frustration, ...]
+   * Format: [lon, lat, heading, speed, frustration, trip_type, ...]
    */
   setAgentData(agents: Float32Array): void {
     const gl = this.gl;
 
-    this.agentCount = agents.length / 5;
+    this.agentCount = agents.length / 6;  // Now 6 floats per agent
 
     if (this.agentCount === 0) return;
 
@@ -310,7 +442,7 @@ export class Renderer {
     gl.bufferData(gl.ARRAY_BUFFER, agents, gl.DYNAMIC_DRAW);
 
     if (this.agentProgram) {
-      const stride = 20; // 5 floats * 4 bytes
+      const stride = 24; // 6 floats * 4 bytes
 
       // Instance attributes
       gl.enableVertexAttribArray(this.agentProgram.attributes.a_position);
@@ -328,6 +460,10 @@ export class Renderer {
       gl.enableVertexAttribArray(this.agentProgram.attributes.a_frustration);
       gl.vertexAttribPointer(this.agentProgram.attributes.a_frustration, 1, gl.FLOAT, false, stride, 16);
       gl.vertexAttribDivisor(this.agentProgram.attributes.a_frustration, 1);
+
+      gl.enableVertexAttribArray(this.agentProgram.attributes.a_tripType);
+      gl.vertexAttribPointer(this.agentProgram.attributes.a_tripType, 1, gl.FLOAT, false, stride, 20);
+      gl.vertexAttribDivisor(this.agentProgram.attributes.a_tripType, 1);
 
       // Quad vertices (not instanced)
       gl.bindBuffer(gl.ARRAY_BUFFER, this.agentQuadBuffer);
@@ -383,6 +519,15 @@ export class Renderer {
     if (this.agentProgram && this.agentCount > 0) {
       gl.useProgram(this.agentProgram.program);
       gl.uniformMatrix4fv(this.agentProgram.uniforms.u_viewProjection, false, viewProjection);
+
+      // Set color mode
+      const colorModeInt = {
+        'trip_type': 0,
+        'frustration': 1,
+        'speed': 2,
+        'direction': 3,
+      }[this.colorMode];
+      gl.uniform1i(this.agentProgram.uniforms.u_colorMode, colorModeInt);
 
       // Agent size based on zoom level - smaller when zoomed out
       const zoom = camera.getZoom();

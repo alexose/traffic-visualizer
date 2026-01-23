@@ -428,6 +428,7 @@ impl AgentPool {
         Some(AgentDetails {
             id: agent_id,
             status: self.status[idx].as_str().to_string(),
+            trip_type: "Unknown".to_string(),
             home_lon: home_cell.lon,
             home_lat: home_cell.lat,
             work_lon: work_cell.lon,

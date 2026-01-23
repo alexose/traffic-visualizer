@@ -2,7 +2,7 @@
  * UI layer for controls, stats, and agent inspection
  */
 
-import type { App, SimulationStats, AgentDetails } from '../main';
+import type { App, SimulationStats, AgentDetails, ColorMode } from '../main';
 
 export class UI {
   private app: App;
@@ -15,6 +15,9 @@ export class UI {
   private speedSlider: HTMLInputElement;
   private speedValue: HTMLElement;
   private timeDisplay: HTMLElement;
+  private colorModeSelect: HTMLSelectElement;
+  private legend: HTMLElement;
+  private legendContent: HTMLElement;
 
   private statActive: HTMLElement;
   private statHome: HTMLElement;
@@ -27,6 +30,7 @@ export class UI {
   private agentPanel: HTMLElement;
   private agentIdSpan: HTMLElement;
   private agentStatus: HTMLElement;
+  private agentTripType: HTMLElement;
   private agentProgress: HTMLElement;
   private agentSpeed: HTMLElement;
   private agentFrustration: HTMLElement;
@@ -44,6 +48,9 @@ export class UI {
     this.speedSlider = document.getElementById('speed-slider') as HTMLInputElement;
     this.speedValue = document.getElementById('speed-value')!;
     this.timeDisplay = document.getElementById('time-display')!;
+    this.colorModeSelect = document.getElementById('color-mode') as HTMLSelectElement;
+    this.legend = document.getElementById('legend')!;
+    this.legendContent = document.getElementById('legend-content')!;
 
     this.statActive = document.getElementById('stat-active')!;
     this.statHome = document.getElementById('stat-home')!;
@@ -56,6 +63,7 @@ export class UI {
     this.agentPanel = document.getElementById('agent-panel')!;
     this.agentIdSpan = document.getElementById('agent-id')!;
     this.agentStatus = document.getElementById('agent-status')!;
+    this.agentTripType = document.getElementById('agent-trip-type')!;
     this.agentProgress = document.getElementById('agent-progress')!;
     this.agentSpeed = document.getElementById('agent-speed')!;
     this.agentFrustration = document.getElementById('agent-frustration')!;
@@ -100,6 +108,16 @@ export class UI {
         sim.set_speed(speed);
       }
     });
+
+    // Color mode dropdown
+    this.colorModeSelect.addEventListener('change', () => {
+      const mode = this.colorModeSelect.value as ColorMode;
+      this.app.setColorMode(mode);
+      this.updateLegend(mode);
+    });
+
+    // Initialize legend
+    this.updateLegend('trip_type');
 
     // Follow agent
     this.followAgentBtn.addEventListener('click', () => {
@@ -168,9 +186,12 @@ export class UI {
       this.agentStatus.classList.add('status-traveling');
     } else if (details.status.includes('Home')) {
       this.agentStatus.classList.add('status-home');
-    } else if (details.status.includes('Work')) {
+    } else if (details.status.includes('At ')) {
       this.agentStatus.classList.add('status-work');
     }
+
+    // Trip type
+    this.agentTripType.textContent = details.trip_type;
 
     // Progress
     this.agentProgress.textContent = `${(details.progress * 100).toFixed(1)}%`;
@@ -207,5 +228,79 @@ export class UI {
     const ampm = hours < 12 ? 'AM' : 'PM';
     const displayHours = hours === 0 ? 12 : hours > 12 ? hours - 12 : hours;
     return `${displayHours}:${mins.toString().padStart(2, '0')} ${ampm}`;
+  }
+
+  private updateLegend(mode: ColorMode): void {
+    this.legend.style.display = 'block';
+
+    if (mode === 'trip_type') {
+      this.legendContent.innerHTML = `
+        <div class="legend-section">
+          <div class="legend-section-title">Work</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(77, 128, 255)"></div><span class="legend-label">Commute</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(51, 89, 179)"></div><span class="legend-label">Construction</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(38, 64, 128)"></div><span class="legend-label">Shift Workers</span></div>
+        </div>
+        <div class="legend-section">
+          <div class="legend-section-title">Healthcare</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 38, 38)"></div><span class="legend-label">Emergency</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 128, 128)"></div><span class="legend-label">Appointments</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(230, 89, 89)"></div><span class="legend-label">Healthcare Workers</span></div>
+        </div>
+        <div class="legend-section">
+          <div class="legend-section-title">Daily Life</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 217, 51)"></div><span class="legend-label">School</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 153, 51)"></div><span class="legend-label">Shopping</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(77, 230, 102)"></div><span class="legend-label">Recreation</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(140, 89, 51)"></div><span class="legend-label">Coffee</span></div>
+        </div>
+        <div class="legend-section">
+          <div class="legend-section-title">Entertainment</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(191, 115, 242)"></div><span class="legend-label">Dinner</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(166, 77, 217)"></div><span class="legend-label">Nightlife</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(128, 51, 179)"></div><span class="legend-label">Late Night</span></div>
+        </div>
+        <div class="legend-section">
+          <div class="legend-section-title">Services</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(51, 230, 230)"></div><span class="legend-label">Airport</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(217, 153, 77)"></div><span class="legend-label">Delivery</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(26, 51, 153)"></div><span class="legend-label">Police</span></div>
+        </div>
+        <div class="legend-section">
+          <div class="legend-section-title">Overnight</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(102, 77, 179)"></div><span class="legend-label">Night Shift</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(153, 128, 230)"></div><span class="legend-label">Late Uber</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(77, 51, 140)"></div><span class="legend-label">Early Morning</span></div>
+        </div>
+        <div class="legend-section">
+          <div class="legend-section-title">Other</div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(242, 230, 179)"></div><span class="legend-label">Church</span></div>
+          <div class="legend-item"><div class="legend-color" style="background: rgb(255, 140, 166)"></div><span class="legend-label">Social</span></div>
+        </div>
+      `;
+    } else if (mode === 'frustration') {
+      this.legendContent.innerHTML = `
+        <div class="legend-item"><div class="legend-color" style="background: rgb(77, 230, 102)"></div><span class="legend-label">Happy (0%)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(166, 217, 77)"></div><span class="legend-label">Content (25%)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 230, 51)"></div><span class="legend-label">Mild (50%)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 153, 51)"></div><span class="legend-label">Annoyed (75%)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 77, 51)"></div><span class="legend-label">Frustrated (100%)</span></div>
+      `;
+    } else if (mode === 'speed') {
+      this.legendContent.innerHTML = `
+        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 51, 51)"></div><span class="legend-label">Stopped (0 km/h)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 128, 51)"></div><span class="legend-label">Slow (30 km/h)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(230, 204, 51)"></div><span class="legend-label">Medium (60 km/h)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(128, 230, 51)"></div><span class="legend-label">Fast (90 km/h)</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(51, 230, 77)"></div><span class="legend-label">Highway (108+ km/h)</span></div>
+      `;
+    } else if (mode === 'direction') {
+      this.legendContent.innerHTML = `
+        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 128, 128)"></div><span class="legend-label">North</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(255, 255, 128)"></div><span class="legend-label">East</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(128, 255, 128)"></div><span class="legend-label">South</span></div>
+        <div class="legend-item"><div class="legend-color" style="background: rgb(128, 128, 255)"></div><span class="legend-label">West</span></div>
+      `;
+    }
   }
 }

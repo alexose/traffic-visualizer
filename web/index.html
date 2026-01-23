@@ -106,6 +106,21 @@
       flex: 1;
     }
 
+    select {
+      background: #4a4a6a;
+      border: 1px solid #5a5a7a;
+      color: #fff;
+      padding: 4px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      flex: 1;
+    }
+
+    select:focus {
+      outline: none;
+      border-color: #8be9fd;
+    }
+
     #stats {
       position: absolute;
       top: 16px;
@@ -233,6 +248,64 @@
       font-size: 12px;
       color: #aaa;
     }
+
+    #legend {
+      position: absolute;
+      top: 220px;
+      right: 16px;
+      background: rgba(26, 26, 46, 0.9);
+      border-radius: 8px;
+      padding: 12px 16px;
+      pointer-events: auto;
+      min-width: 160px;
+    }
+
+    #legend h3 {
+      font-size: 12px;
+      margin-bottom: 8px;
+      color: #8be9fd;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 4px;
+      font-size: 11px;
+    }
+
+    .legend-color {
+      width: 14px;
+      height: 14px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+
+    .legend-label {
+      color: #ccc;
+      white-space: nowrap;
+    }
+
+    .legend-section {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid #333;
+    }
+
+    .legend-section:first-child {
+      margin-top: 0;
+      padding-top: 0;
+      border-top: none;
+    }
+
+    .legend-section-title {
+      font-size: 10px;
+      color: #888;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
   </style>
 </head>
 <body>
@@ -265,6 +338,15 @@
           <div class="control-row">
             <label>Time:</label>
             <span id="time-display">12:00 AM</span>
+          </div>
+          <div class="control-row">
+            <label>Color:</label>
+            <select id="color-mode">
+              <option value="trip_type">Trip Type</option>
+              <option value="frustration">Frustration</option>
+              <option value="speed">Speed</option>
+              <option value="direction">Direction</option>
+            </select>
           </div>
         </div>
 
@@ -301,6 +383,12 @@
           </div>
         </div>
 
+        <!-- Legend -->
+        <div id="legend" style="display: none;">
+          <h3>Legend</h3>
+          <div id="legend-content"></div>
+        </div>
+
         <!-- Agent Panel -->
         <div id="agent-panel">
           <h2>
@@ -310,6 +398,10 @@
           <div class="agent-info-row">
             <label>Status:</label>
             <span id="agent-status">-</span>
+          </div>
+          <div class="agent-info-row">
+            <label>Trip Type:</label>
+            <span id="agent-trip-type">-</span>
           </div>
           <div class="agent-info-row">
             <label>Progress:</label>

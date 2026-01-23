@@ -1,5 +1,5 @@
 import { Camera } from './camera';
-import { Renderer } from './renderer';
+import { Renderer, ColorMode } from './renderer';
 import { UI } from './ui/index';
 
 // WASM module type declarations
@@ -18,6 +18,7 @@ interface SimulationStats {
 interface AgentDetails {
   id: number;
   status: string;
+  trip_type: string;
   home_lon: number;
   home_lat: number;
   work_lon: number;
@@ -388,11 +389,15 @@ class App {
   getCamera(): Camera {
     return this.camera;
   }
+
+  setColorMode(mode: ColorMode): void {
+    this.renderer.setColorMode(mode);
+  }
 }
 
 // Start the app
 const app = new App();
 app.start();
 
-export type { SimulationStats, AgentDetails, Simulation };
+export type { SimulationStats, AgentDetails, Simulation, ColorMode };
 export { App };
