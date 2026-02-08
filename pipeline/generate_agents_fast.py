@@ -310,7 +310,19 @@ def generate_agents(num_agents: int, zones, cells, node_to_zone, zone_capacity,
     for i in tqdm(range(num_agents)):
         trip_type = trip_types[i]
         trip_info = TRIP_TYPES[trip_type]
-        trip_type_ids[i] = TRIP_TYPE_IDS[trip_type]
+
+        # For through-traffic with base_type, use base type's ID for coloring
+        # Set bit 7 (0x80) as through-traffic flag
+        base_type = trip_info.get('base_type')
+        is_through = trip_info.get('is_through_traffic', False)
+
+        if base_type and base_type in TRIP_TYPE_IDS:
+            base_id = TRIP_TYPE_IDS[base_type]
+        else:
+            base_id = TRIP_TYPE_IDS[trip_type]
+
+        # Encode: bit 7 = through-traffic flag, bits 0-6 = trip type ID
+        trip_type_ids[i] = base_id | (0x80 if is_through else 0)
 
         origin_type = trip_info['origin']
         dest_type = trip_info['dest']
@@ -501,11 +513,8 @@ def main():
         boundary_entries=boundary_entries, seed=args.seed
     )
 
-    # Count through-traffic agents
-    through_traffic_count = sum(1 for tt_id in trip_type_ids
-                                if list(TRIP_TYPES.keys())[tt_id].startswith(('commute_vancouver', 'commute_salem',
-                                    'commute_clackamas', 'commute_east', 'commute_west',
-                                    'through_', 'freight_', 'coast_trip', 'mountain_trip')))
+    # Count through-traffic agents (bit 7 = 0x80 indicates through-traffic)
+    through_traffic_count = sum(1 for tt_id in trip_type_ids if tt_id & 0x80)
     print(f"\nThrough-traffic agents: {through_traffic_count} ({through_traffic_count/args.num_agents*100:.1f}%)")
 
     # Save

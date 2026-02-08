@@ -10,6 +10,81 @@ export type ColorMode = 'trip_type' | 'frustration' | 'speed' | 'direction';
 // Color modes for road rendering
 export type RoadColorMode = 'road_type' | 'congestion' | 'lanes' | 'bottleneck';
 
+// Simple vertex shader for corridor overlay
+const CORRIDOR_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+uniform mat4 u_viewProjection;
+
+in vec2 a_position;
+
+void main() {
+  gl_Position = u_viewProjection * vec4(a_position, 0.0, 1.0);
+}
+`;
+
+// Fragment shader for corridor edges (cyan/bright color)
+const CORRIDOR_EDGE_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+out vec4 fragColor;
+
+void main() {
+  fragColor = vec4(0.0, 1.0, 1.0, 0.8);  // Bright cyan
+}
+`;
+
+// Vertex shader for corridor entry points (circles)
+const CORRIDOR_POINT_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+uniform mat4 u_viewProjection;
+uniform float u_pointSize;
+
+in vec2 a_position;
+in float a_corridorCode;
+in float a_direction;
+
+out float v_corridorCode;
+out float v_direction;
+
+void main() {
+  gl_Position = u_viewProjection * vec4(a_position, 0.0, 1.0);
+  gl_PointSize = u_pointSize;
+  v_corridorCode = a_corridorCode;
+  v_direction = a_direction;
+}
+`;
+
+// Fragment shader for corridor entry points (colored by direction)
+const CORRIDOR_POINT_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+in float v_corridorCode;
+in float v_direction;
+out vec4 fragColor;
+
+void main() {
+  // Draw as circle
+  vec2 coord = gl_PointCoord - vec2(0.5);
+  if (length(coord) > 0.5) discard;
+
+  // Color by direction: 0=north (blue), 1=south (red), 2=east (green), 3=west (yellow)
+  vec3 color;
+  if (v_direction < 0.5) {
+    color = vec3(0.2, 0.5, 1.0);  // North - blue
+  } else if (v_direction < 1.5) {
+    color = vec3(1.0, 0.3, 0.3);  // South - red
+  } else if (v_direction < 2.5) {
+    color = vec3(0.3, 1.0, 0.3);  // East - green
+  } else {
+    color = vec3(1.0, 1.0, 0.3);  // West - yellow
+  }
+
+  fragColor = vec4(color, 1.0);
+}
+`;
+
 // Vertex shader for roads
 const ROAD_VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -174,7 +249,8 @@ out vec4 fragColor;
 
 // Trip type colors - grouped by category with consistent hues
 vec3 getTripTypeColor(float tripType) {
-  int t = int(tripType);
+  // Bit 7 (0x80) is through-traffic flag - mask it off for color lookup
+  int t = int(tripType) & 0x7F;
 
   // Work trips (0-5): Blue hue (0.6)
   if (t <= 5) {
@@ -257,10 +333,7 @@ vec3 getTripTypeColor(float tripType) {
     return vec3(0.45, 0.35, 0.7);                 // 24hr_store_shift
   }
 
-  // Cruising for parking (37): Orange
-  if (t == 37) return vec3(1.0, 0.6, 0.1);
-
-  // Default
+  // Default for any unhandled types
   return vec3(0.5, 0.5, 0.5);
 }
 
@@ -343,11 +416,14 @@ export class Renderer {
   private colorMode: ColorMode = 'trip_type';
   private roadColorMode: RoadColorMode = 'road_type';
   private roadOpacity: number = 0.15;
+  private showCorridors: boolean = false;
 
   // Shaders
   private roadProgram: ShaderProgram | null = null;
   private agentProgram: ShaderProgram | null = null;
   private parkedProgram: ShaderProgram | null = null;
+  private corridorEdgeProgram: ShaderProgram | null = null;
+  private corridorPointProgram: ShaderProgram | null = null;
 
   // Road buffers
   private roadVAO: WebGLVertexArrayObject | null = null;
@@ -364,6 +440,14 @@ export class Renderer {
   private parkedVAO: WebGLVertexArrayObject | null = null;
   private parkedBuffer: WebGLBuffer | null = null;
   private parkedCount: number = 0;
+
+  // Corridor buffers
+  private corridorEdgeVAO: WebGLVertexArrayObject | null = null;
+  private corridorEdgeBuffer: WebGLBuffer | null = null;
+  private corridorEdgeCount: number = 0;
+  private corridorPointVAO: WebGLVertexArrayObject | null = null;
+  private corridorPointBuffer: WebGLBuffer | null = null;
+  private corridorPointCount: number = 0;
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
@@ -396,6 +480,16 @@ export class Renderer {
 
     this.parkedProgram = this.createProgram(PARKED_VERTEX_SHADER, PARKED_FRAGMENT_SHADER, {
       attributes: ['a_position'],
+      uniforms: ['u_viewProjection', 'u_pointSize'],
+    });
+
+    this.corridorEdgeProgram = this.createProgram(CORRIDOR_VERTEX_SHADER, CORRIDOR_EDGE_FRAGMENT_SHADER, {
+      attributes: ['a_position'],
+      uniforms: ['u_viewProjection'],
+    });
+
+    this.corridorPointProgram = this.createProgram(CORRIDOR_POINT_VERTEX_SHADER, CORRIDOR_POINT_FRAGMENT_SHADER, {
+      attributes: ['a_position', 'a_corridorCode', 'a_direction'],
       uniforms: ['u_viewProjection', 'u_pointSize'],
     });
   }
@@ -475,6 +569,14 @@ export class Renderer {
     // Parked car VAO (simple points)
     this.parkedVAO = gl.createVertexArray();
     this.parkedBuffer = gl.createBuffer();
+
+    // Corridor edge VAO (lines)
+    this.corridorEdgeVAO = gl.createVertexArray();
+    this.corridorEdgeBuffer = gl.createBuffer();
+
+    // Corridor entry point VAO (points)
+    this.corridorPointVAO = gl.createVertexArray();
+    this.corridorPointBuffer = gl.createBuffer();
   }
 
   setColorMode(mode: ColorMode): void {
@@ -495,6 +597,80 @@ export class Renderer {
 
   setRoadOpacity(opacity: number): void {
     this.roadOpacity = opacity;
+  }
+
+  setShowCorridors(show: boolean): void {
+    this.showCorridors = show;
+  }
+
+  getShowCorridors(): boolean {
+    return this.showCorridors;
+  }
+
+  /**
+   * Set corridor entry point data for rendering
+   * Format: [lon, lat, corridor_code, direction, ...]
+   */
+  setCorridorEntries(data: Float32Array): void {
+    const gl = this.gl;
+
+    this.corridorPointCount = data.length / 4;
+
+    if (this.corridorPointCount === 0) return;
+
+    gl.bindVertexArray(this.corridorPointVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.corridorPointBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+
+    if (this.corridorPointProgram) {
+      const stride = 16; // 4 floats * 4 bytes
+
+      gl.enableVertexAttribArray(this.corridorPointProgram.attributes.a_position);
+      gl.vertexAttribPointer(this.corridorPointProgram.attributes.a_position, 2, gl.FLOAT, false, stride, 0);
+
+      gl.enableVertexAttribArray(this.corridorPointProgram.attributes.a_corridorCode);
+      gl.vertexAttribPointer(this.corridorPointProgram.attributes.a_corridorCode, 1, gl.FLOAT, false, stride, 8);
+
+      gl.enableVertexAttribArray(this.corridorPointProgram.attributes.a_direction);
+      gl.vertexAttribPointer(this.corridorPointProgram.attributes.a_direction, 1, gl.FLOAT, false, stride, 12);
+    }
+
+    gl.bindVertexArray(null);
+    console.log(`Set ${this.corridorPointCount} corridor entry points`);
+  }
+
+  /**
+   * Set corridor edge data for rendering
+   * Format: [from_lon, from_lat, to_lon, to_lat, ...]
+   */
+  setCorridorEdges(data: Float32Array): void {
+    const gl = this.gl;
+
+    // Convert to line vertices (2 vertices per edge)
+    this.corridorEdgeCount = (data.length / 4) * 2;
+
+    if (this.corridorEdgeCount === 0) return;
+
+    const vertices = new Float32Array(this.corridorEdgeCount * 2);
+    let vi = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      vertices[vi++] = data[i];     // from_lon
+      vertices[vi++] = data[i + 1]; // from_lat
+      vertices[vi++] = data[i + 2]; // to_lon
+      vertices[vi++] = data[i + 3]; // to_lat
+    }
+
+    gl.bindVertexArray(this.corridorEdgeVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.corridorEdgeBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+
+    if (this.corridorEdgeProgram) {
+      gl.enableVertexAttribArray(this.corridorEdgeProgram.attributes.a_position);
+      gl.vertexAttribPointer(this.corridorEdgeProgram.attributes.a_position, 2, gl.FLOAT, false, 0, 0);
+    }
+
+    gl.bindVertexArray(null);
+    console.log(`Set ${this.corridorEdgeCount / 2} corridor edges`);
   }
 
   resize(width: number, height: number, dpr: number): void {
@@ -795,6 +971,47 @@ export class Renderer {
       }
     } else if (this.frameCount < 5) {
       console.log('Not rendering roads:', this.roadProgram ? 'has program' : 'no program', 'vertexCount:', this.roadVertexCount);
+    }
+
+    // Render corridor overlay if enabled
+    if (this.showCorridors) {
+      // Render corridor edges (cyan lines)
+      if (this.corridorEdgeProgram && this.corridorEdgeCount > 0) {
+        gl.useProgram(this.corridorEdgeProgram.program);
+        gl.uniformMatrix4fv(this.corridorEdgeProgram.uniforms.u_viewProjection, false, viewProjection);
+
+        gl.bindVertexArray(this.corridorEdgeVAO);
+
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+        // Thicker lines for corridor edges
+        gl.lineWidth(2);
+
+        gl.drawArrays(gl.LINES, 0, this.corridorEdgeCount);
+
+        gl.disable(gl.BLEND);
+      }
+
+      // Render corridor entry points (colored circles)
+      if (this.corridorPointProgram && this.corridorPointCount > 0) {
+        gl.useProgram(this.corridorPointProgram.program);
+        gl.uniformMatrix4fv(this.corridorPointProgram.uniforms.u_viewProjection, false, viewProjection);
+
+        // Large point size for entry points
+        const zoom = camera.getZoom();
+        const pointSize = Math.max(10, Math.min(30, zoom * 2));
+        gl.uniform1f(this.corridorPointProgram.uniforms.u_pointSize, pointSize);
+
+        gl.bindVertexArray(this.corridorPointVAO);
+
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+        gl.drawArrays(gl.POINTS, 0, this.corridorPointCount);
+
+        gl.disable(gl.BLEND);
+      }
     }
 
     // Render parked cars (grey dots) - render before agents so they appear behind

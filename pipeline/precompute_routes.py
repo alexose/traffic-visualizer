@@ -81,10 +81,22 @@ def build_adjacency(nodes, edges):
     return adj, adj_reverse
 
 
-def create_zones(nodes, grid_size=20):
-    """Create zones using a grid overlay."""
+def create_zones(nodes, edges, grid_size=20):
+    """Create zones using a grid overlay.
+
+    For zones containing highway nodes, the representative node is chosen
+    from highway nodes to ensure through-traffic stays on highways.
+    """
     if not nodes:
         return [], [], {}
+
+    # Build set of highway nodes (road_type=0)
+    highway_nodes = set()
+    for edge in edges:
+        if edge['road_type'] == 0:
+            highway_nodes.add(edge['from'])
+            highway_nodes.add(edge['to'])
+    print(f"  Found {len(highway_nodes)} highway nodes for zone centroid selection")
 
     lons = [n[0] for n in nodes]
     lats = [n[1] for n in nodes]
@@ -113,6 +125,7 @@ def create_zones(nodes, grid_size=20):
     # Create zone info (centroid, representative node)
     zones = []
     zone_id_map = {}  # old_zone_id -> new_sequential_id
+    highway_rep_count = 0
 
     for old_id in sorted(zone_nodes.keys()):
         if not zone_nodes[old_id]:
@@ -127,21 +140,36 @@ def create_zones(nodes, grid_size=20):
         centroid_lon = sum(zone_lons) / len(zone_lons)
         centroid_lat = sum(zone_lats) / len(zone_lats)
 
-        # Find node closest to centroid
-        best_node = None
-        best_dist = float('inf')
-        for n in zone_nodes[old_id]:
-            d = (nodes[n][0] - centroid_lon)**2 + (nodes[n][1] - centroid_lat)**2
-            if d < best_dist:
-                best_dist = d
-                best_node = n
+        # Check if zone has highway nodes
+        zone_highway_nodes = [n for n in zone_nodes[old_id] if n in highway_nodes]
+
+        if zone_highway_nodes:
+            # Prefer highway node closest to centroid as representative
+            best_node = None
+            best_dist = float('inf')
+            for n in zone_highway_nodes:
+                d = (nodes[n][0] - centroid_lon)**2 + (nodes[n][1] - centroid_lat)**2
+                if d < best_dist:
+                    best_dist = d
+                    best_node = n
+            highway_rep_count += 1
+        else:
+            # No highway nodes, use any node closest to centroid
+            best_node = None
+            best_dist = float('inf')
+            for n in zone_nodes[old_id]:
+                d = (nodes[n][0] - centroid_lon)**2 + (nodes[n][1] - centroid_lat)**2
+                if d < best_dist:
+                    best_dist = d
+                    best_node = n
 
         zones.append({
             'id': new_id,
             'centroid_lon': centroid_lon,
             'centroid_lat': centroid_lat,
             'representative_node': best_node,
-            'node_count': len(zone_nodes[old_id])
+            'node_count': len(zone_nodes[old_id]),
+            'has_highway': len(zone_highway_nodes) > 0
         })
 
     # Remap node_to_zone with sequential IDs
@@ -150,7 +178,7 @@ def create_zones(nodes, grid_size=20):
         if old_zone_id in zone_id_map:
             node_to_zone_sequential[node_id] = zone_id_map[old_zone_id]
 
-    print(f"Created {len(zones)} zones from {grid_size}x{grid_size} grid")
+    print(f"Created {len(zones)} zones from {grid_size}x{grid_size} grid ({highway_rep_count} with highway centroids)")
     return zones, node_to_zone_sequential, zone_nodes
 
 
@@ -430,7 +458,7 @@ def main():
     adj, adj_reverse = build_adjacency(nodes, edges)
 
     # Create zones
-    zones, node_to_zone, zone_nodes = create_zones(nodes, grid_size=args.grid_size)
+    zones, node_to_zone, zone_nodes = create_zones(nodes, edges, grid_size=args.grid_size)
 
     # Convert node_to_zone dict to list for the new functions
     num_nodes = len(nodes)

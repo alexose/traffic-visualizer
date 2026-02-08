@@ -860,6 +860,11 @@ impl Routes {
 
     /// Build first-mile path from a node to its zone centroid
     fn get_first_mile(&self, start_node: u32, edges: &[Edge]) -> Vec<u32> {
+        self.get_first_mile_internal(start_node, edges, false)
+    }
+
+    /// Build first-mile path, optionally stopping when hitting non-highway edges
+    fn get_first_mile_internal(&self, start_node: u32, edges: &[Edge], highway_only: bool) -> Vec<u32> {
         let mut path = Vec::new();
         let mut current = start_node as usize;
 
@@ -872,6 +877,16 @@ impl Routes {
             if edge_id == NO_EDGE {
                 break; // Reached centroid or no path
             }
+
+            // For highway-only mode, stop if this edge is not a highway
+            if highway_only {
+                if let Some(edge) = edges.get(edge_id as usize) {
+                    if edge.road_type != 0 {
+                        break; // Not a highway, stop here
+                    }
+                }
+            }
+
             path.push(edge_id);
             // Move to the next node (edge.to for predecessor means we go toward centroid)
             if let Some(edge) = edges.get(edge_id as usize) {
@@ -885,6 +900,11 @@ impl Routes {
 
     /// Build last-mile path from zone centroid to destination node
     fn get_last_mile(&self, end_node: u32, edges: &[Edge]) -> Vec<u32> {
+        self.get_last_mile_internal(end_node, edges, false)
+    }
+
+    /// Build last-mile path, optionally only using highway edges
+    fn get_last_mile_internal(&self, end_node: u32, edges: &[Edge], highway_only: bool) -> Vec<u32> {
         // We need to reconstruct path from centroid to end_node
         // successor_from_centroid[node] = edge that leads TO this node from centroid direction
         // So we trace backward from end_node and reverse
@@ -899,6 +919,16 @@ impl Routes {
             if edge_id == NO_EDGE {
                 break; // Reached centroid or no path
             }
+
+            // For highway-only mode, stop if this edge is not a highway
+            if highway_only {
+                if let Some(edge) = edges.get(edge_id as usize) {
+                    if edge.road_type != 0 {
+                        break; // Not a highway, stop here
+                    }
+                }
+            }
+
             path.push(edge_id);
             // Move backward (edge.from is where we came from)
             if let Some(edge) = edges.get(edge_id as usize) {
@@ -913,10 +943,36 @@ impl Routes {
 
     /// Build complete route: first_mile + zone_route + last_mile
     fn build_full_route(&self, home_node: u32, work_node: u32, home_zone: u16, work_zone: u16, edges: &[Edge]) -> Vec<u32> {
+        self.build_full_route_internal(home_node, work_node, home_zone, work_zone, edges, false)
+    }
+
+    /// Build complete route for through-traffic
+    /// Uses full first-mile to reach zone centroid, then zone route (mostly highway)
+    /// Skips last-mile since through-traffic exits at highway boundary
+    fn build_through_traffic_route(&self, home_node: u32, _work_node: u32, home_zone: u16, work_zone: u16, edges: &[Edge]) -> Vec<u32> {
+        let mut full_route = Vec::new();
+
+        // First mile: home_node -> home_zone centroid (full path, not highway-only)
+        // This connects the entry point to where the zone route starts
+        let first_mile = self.get_first_mile_internal(home_node, edges, false);
+        full_route.extend_from_slice(&first_mile);
+
+        // Zone-to-zone route (98% highway)
+        let zone_route = self.get_zone_route(home_zone, work_zone);
+        full_route.extend_from_slice(zone_route);
+
+        // Skip last-mile for through-traffic - they'll end at dest zone centroid
+        // which should be on a highway
+
+        full_route
+    }
+
+    /// Build complete route with optional highway-only mode for first/last mile
+    fn build_full_route_internal(&self, home_node: u32, work_node: u32, home_zone: u16, work_zone: u16, edges: &[Edge], highway_only: bool) -> Vec<u32> {
         let mut full_route = Vec::new();
 
         // First mile: home_node -> home_zone centroid
-        let first_mile = self.get_first_mile(home_node, edges);
+        let first_mile = self.get_first_mile_internal(home_node, edges, highway_only);
         full_route.extend_from_slice(&first_mile);
 
         // Zone-to-zone route
@@ -924,10 +980,164 @@ impl Routes {
         full_route.extend_from_slice(zone_route);
 
         // Last mile: work_zone centroid -> work_node
-        let last_mile = self.get_last_mile(work_node, edges);
+        let last_mile = self.get_last_mile_internal(work_node, edges, highway_only);
         full_route.extend_from_slice(&last_mile);
 
         full_route
+    }
+}
+
+// ============ Corridor Routes (Highway-to-Highway) ============
+
+/// Entry point on the highway network boundary
+struct CorridorEntry {
+    node_id: u32,
+    corridor_code: u8,  // Destination code (which highway)
+    direction: u8,      // 0=north, 1=south, 2=east, 3=west
+}
+
+/// Pre-computed direct routes between highway entry/exit points
+struct Corridors {
+    entries: Vec<CorridorEntry>,
+    node_to_entry_idx: std::collections::HashMap<u32, usize>,
+    route_index: Vec<(u32, u16)>,  // (offset, length) for each entry pair
+    route_data: Vec<u32>,          // flat array of edge IDs
+    num_entries: usize,
+}
+
+impl Corridors {
+    fn new() -> Self {
+        Corridors {
+            entries: Vec::new(),
+            node_to_entry_idx: std::collections::HashMap::new(),
+            route_index: Vec::new(),
+            route_data: Vec::new(),
+            num_entries: 0,
+        }
+    }
+
+    fn load(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut cursor = Cursor::new(data);
+        let mut buf4 = [0u8; 4];
+
+        // Header: magic
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        if &buf4 != b"CORR" {
+            return Err("Invalid corridors magic".to_string());
+        }
+
+        // Version
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        let _version = u32::from_le_bytes(buf4);
+
+        // num_entries
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        let num_entries = u32::from_le_bytes(buf4) as usize;
+
+        // num_routes
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        let num_routes = u32::from_le_bytes(buf4) as usize;
+
+        // num_corridor_codes
+        cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        let num_corridor_codes = u32::from_le_bytes(buf4) as usize;
+
+        // Skip corridor codes (we don't need them for routing)
+        for _ in 0..num_corridor_codes {
+            cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+        }
+
+        self.num_entries = num_entries;
+
+        // Read entries: [node_id (u32), corridor_code (u8), direction (u8), pad (u16)]
+        self.entries.clear();
+        self.entries.reserve(num_entries);
+        self.node_to_entry_idx.clear();
+
+        for i in 0..num_entries {
+            let mut buf8 = [0u8; 8];
+            cursor.read_exact(&mut buf8).map_err(|e| e.to_string())?;
+            let node_id = u32::from_le_bytes([buf8[0], buf8[1], buf8[2], buf8[3]]);
+            let corridor_code = buf8[4];
+            let direction = buf8[5];
+
+            self.entries.push(CorridorEntry {
+                node_id,
+                corridor_code,
+                direction,
+            });
+            self.node_to_entry_idx.insert(node_id, i);
+        }
+
+        // Read route index: [offset (u32), length (u16), pad (u16)]
+        self.route_index.clear();
+        self.route_index.reserve(num_routes);
+
+        for _ in 0..num_routes {
+            let mut buf8 = [0u8; 8];
+            cursor.read_exact(&mut buf8).map_err(|e| e.to_string())?;
+            let offset = u32::from_le_bytes([buf8[0], buf8[1], buf8[2], buf8[3]]);
+            let length = u16::from_le_bytes([buf8[4], buf8[5]]);
+            self.route_index.push((offset, length));
+        }
+
+        // Read route data (remaining bytes)
+        let remaining = data.len() - cursor.position() as usize;
+        let num_edges = remaining / 4;
+        self.route_data.clear();
+        self.route_data.reserve(num_edges);
+
+        for _ in 0..num_edges {
+            cursor.read_exact(&mut buf4).map_err(|e| e.to_string())?;
+            self.route_data.push(u32::from_le_bytes(buf4));
+        }
+
+        Ok(())
+    }
+
+    /// Get corridor route between two entry points by node ID
+    fn get_route(&self, from_node: u32, to_node: u32) -> &[u32] {
+        let from_idx = match self.node_to_entry_idx.get(&from_node) {
+            Some(&idx) => idx,
+            None => return &[],
+        };
+        let to_idx = match self.node_to_entry_idx.get(&to_node) {
+            Some(&idx) => idx,
+            None => return &[],
+        };
+
+        let route_idx = from_idx * self.num_entries + to_idx;
+        if route_idx >= self.route_index.len() {
+            return &[];
+        }
+
+        let (offset, length) = self.route_index[route_idx];
+        let start = offset as usize;
+        let end = start + length as usize;
+
+        if end > self.route_data.len() {
+            return &[];
+        }
+
+        &self.route_data[start..end]
+    }
+
+    /// Check if a node is a corridor entry point
+    fn is_entry_point(&self, node_id: u32) -> bool {
+        self.node_to_entry_idx.contains_key(&node_id)
+    }
+
+    /// Find the nearest entry point to a given node (by node ID proximity)
+    /// Returns None if no entry points exist
+    fn find_nearest_entry(&self, node_id: u32) -> Option<u32> {
+        // Direct match
+        if self.node_to_entry_idx.contains_key(&node_id) {
+            return Some(node_id);
+        }
+
+        // No sophisticated search needed - through-traffic agents
+        // should already have entry points as their home/work nodes
+        None
     }
 }
 
@@ -1093,6 +1303,7 @@ pub struct ParkingStats {
 pub struct Simulation {
     network: Network,
     routes: Routes,
+    corridors: Corridors,  // Highway-to-highway routes for through-traffic
     agents: AgentData,
     travelers: TravelState,
     congestion: CongestionState,
@@ -1120,6 +1331,7 @@ impl Simulation {
         Simulation {
             network: Network::new(),
             routes: Routes::new(),
+            corridors: Corridors::new(),
             agents: AgentData::new(),
             travelers: TravelState { travelers: Vec::new() },
             congestion: CongestionState::new(0),
@@ -1232,6 +1444,73 @@ impl Simulation {
                 false
             }
         }
+    }
+
+    #[wasm_bindgen]
+    pub fn load_corridors(&mut self, data: &[u8]) -> bool {
+        match self.corridors.load(data) {
+            Ok(_) => {
+                console_log!("Loaded {} corridor entry points, {} route edges",
+                    self.corridors.entries.len(), self.corridors.route_data.len());
+                true
+            }
+            Err(e) => {
+                console_log!("Corridors load error: {}", e);
+                false
+            }
+        }
+    }
+
+    /// Get corridor entry points for visualization
+    /// Returns [lon, lat, corridor_code, direction, ...] for each entry point
+    #[wasm_bindgen]
+    pub fn get_corridor_entries(&self) -> Vec<f32> {
+        let mut result = Vec::new();
+
+        for entry in &self.corridors.entries {
+            if let Some(node) = self.network.nodes.get(entry.node_id as usize) {
+                result.push(node.lon);
+                result.push(node.lat);
+                result.push(entry.corridor_code as f32);
+                result.push(entry.direction as f32);
+            }
+        }
+
+        result
+    }
+
+    /// Get all edges used in corridor routes for visualization
+    /// Returns [from_lon, from_lat, to_lon, to_lat, ...] for each unique corridor edge
+    #[wasm_bindgen]
+    pub fn get_corridor_edges(&self) -> Vec<f32> {
+        // Collect unique edge IDs from all corridor routes
+        let mut edge_set = std::collections::HashSet::new();
+        for &edge_id in &self.corridors.route_data {
+            edge_set.insert(edge_id);
+        }
+
+        let mut result = Vec::new();
+        for edge_id in edge_set {
+            if let Some(edge) = self.network.edges.get(edge_id as usize) {
+                if let (Some(from_node), Some(to_node)) = (
+                    self.network.nodes.get(edge.from as usize),
+                    self.network.nodes.get(edge.to as usize)
+                ) {
+                    result.push(from_node.lon);
+                    result.push(from_node.lat);
+                    result.push(to_node.lon);
+                    result.push(to_node.lat);
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Get number of corridor entry points
+    #[wasm_bindgen]
+    pub fn num_corridor_entries(&self) -> usize {
+        self.corridors.entries.len()
     }
 
     #[wasm_bindgen]
@@ -1660,8 +1939,24 @@ impl Simulation {
         // Remove from parked vehicles list
         self.parking.parked_vehicles.retain(|pv| pv.agent_idx != agent_id);
 
-        // Build full route: first_mile + zone_route + last_mile
-        let route = self.routes.build_full_route(from_node, to_node, from_zone, to_zone, &self.network.edges);
+        // Check if this is through-traffic (bit 7 of trip_type is set)
+        let is_through_traffic = (self.agents.trip_type[idx] & 0x80) != 0;
+
+        // Build route: through-traffic uses pre-computed corridor routes (highway-to-highway)
+        let route = if is_through_traffic {
+            // Through-traffic: use direct corridor routes (highway entry to highway exit)
+            // These are pre-computed routes that stay entirely on highways
+            let corridor_route = self.corridors.get_route(from_node, to_node);
+            if !corridor_route.is_empty() {
+                corridor_route.to_vec()
+            } else {
+                // Fallback to zone-based routing if no corridor route
+                self.routes.build_through_traffic_route(from_node, to_node, from_zone, to_zone, &self.network.edges)
+            }
+        } else {
+            // Regular traffic: first_mile + zone_route + last_mile
+            self.routes.build_full_route(from_node, to_node, from_zone, to_zone, &self.network.edges)
+        };
 
         if route.is_empty() {
             return; // No route

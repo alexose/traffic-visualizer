@@ -19,8 +19,11 @@ export class UI {
   private roadColorModeSelect: HTMLSelectElement | null;
   private legend: HTMLElement;
   private legendContent: HTMLElement;
+  private legendToggle: HTMLElement;
   private roadOpacitySlider: HTMLInputElement;
   private roadOpacityValue: HTMLElement;
+  private showCorridorsCheckbox: HTMLInputElement | null;
+  private corridorInfo: HTMLElement | null;
 
   private statActive: HTMLElement;
   private statHome: HTMLElement;
@@ -60,6 +63,7 @@ export class UI {
     this.colorModeSelect = document.getElementById('color-mode') as HTMLSelectElement;
     this.legend = document.getElementById('legend')!;
     this.legendContent = document.getElementById('legend-content')!;
+    this.legendToggle = document.getElementById('legend-toggle')!;
     this.roadOpacitySlider = document.getElementById('road-opacity') as HTMLInputElement;
     this.roadOpacityValue = document.getElementById('road-opacity-value')!;
 
@@ -77,6 +81,8 @@ export class UI {
     this.statCruising = document.getElementById('stat-cruising');
     this.statAvgCruiseTime = document.getElementById('stat-avg-cruise-time');
     this.roadColorModeSelect = document.getElementById('road-color-mode') as HTMLSelectElement;
+    this.showCorridorsCheckbox = document.getElementById('show-corridors') as HTMLInputElement;
+    this.corridorInfo = document.getElementById('corridor-info');
 
     this.agentPanel = document.getElementById('agent-panel')!;
     this.agentIdSpan = document.getElementById('agent-id')!;
@@ -140,12 +146,25 @@ export class UI {
     // Initialize legend
     this.updateLegend('trip_type', 'road_type');
 
+    // Legend toggle
+    this.legendToggle.addEventListener('click', () => {
+      this.legend.classList.toggle('collapsed');
+    });
+
     // Road opacity slider
     this.roadOpacitySlider.addEventListener('input', () => {
       const opacity = parseInt(this.roadOpacitySlider.value);
       this.roadOpacityValue.textContent = `${opacity}%`;
       this.app.setRoadOpacity(opacity / 100);
     });
+
+    // Corridor toggle
+    if (this.showCorridorsCheckbox) {
+      this.showCorridorsCheckbox.addEventListener('change', () => {
+        const show = this.showCorridorsCheckbox!.checked;
+        this.app.setShowCorridors(show);
+      });
+    }
 
     // Follow agent
     this.followAgentBtn.addEventListener('click', () => {

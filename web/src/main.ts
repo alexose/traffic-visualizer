@@ -55,6 +55,10 @@ interface Simulation {
   load_cells(data: Uint8Array): boolean;
   load_agents(data: Uint8Array): boolean;
   load_parking(data: Uint8Array): boolean;
+  load_corridors(data: Uint8Array): boolean;
+  get_corridor_entries(): Float32Array;
+  get_corridor_edges(): Float32Array;
+  num_corridor_entries(): number;
   tick(dt: number): void;
   get_visible_agents(minLon: number, maxLon: number, minLat: number, maxLat: number): Float32Array;
   get_parked_vehicles(minLon: number, maxLon: number, minLat: number, maxLat: number): Float32Array;
@@ -230,6 +234,10 @@ class App {
       load_cells(): boolean { return true; }
       load_agents(): boolean { return true; }
       load_parking(): boolean { return true; }
+      load_corridors(): boolean { return true; }
+      get_corridor_entries(): Float32Array { return new Float32Array(0); }
+      get_corridor_edges(): Float32Array { return new Float32Array(0); }
+      num_corridor_entries(): number { return 0; }
       tick(): void {}
       get_visible_agents(): Float32Array { return new Float32Array(0); }
       get_parked_vehicles(): Float32Array { return new Float32Array(0); }
@@ -359,6 +367,7 @@ class App {
       { name: 'routes', path: '/data/routes.bin', loader: 'load_routes' as const },
       { name: 'agents', path: '/data/agents_fast.bin', loader: 'load_agents' as const },
       { name: 'parking', path: '/data/parking.bin', loader: 'load_parking' as const },
+      { name: 'corridors', path: '/data/corridors.bin', loader: 'load_corridors' as const },
     ];
 
     for (let i = 0; i < dataFiles.length; i++) {
@@ -553,6 +562,22 @@ class App {
 
   setRoadOpacity(opacity: number): void {
     this.renderer.setRoadOpacity(opacity);
+  }
+
+  setShowCorridors(show: boolean): void {
+    this.renderer.setShowCorridors(show);
+
+    // Load corridor data on first toggle if not already loaded
+    if (show && this.simulation) {
+      const entries = this.simulation.get_corridor_entries();
+      const edges = this.simulation.get_corridor_edges();
+      if (entries.length > 0) {
+        this.renderer.setCorridorEntries(entries);
+      }
+      if (edges.length > 0) {
+        this.renderer.setCorridorEdges(edges);
+      }
+    }
   }
 }
 

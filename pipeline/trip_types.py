@@ -407,6 +407,7 @@ TRIP_TYPES = {
         'dest_strategy': 'weighted_distance',
         'description': 'Vancouver WA commuters to Portland jobs',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',  # Same motivation as local commuters
     },
     'commute_vancouver_early': {
         'probability': 0.02,
@@ -417,6 +418,7 @@ TRIP_TYPES = {
         'dest_strategy': 'weighted_distance',
         'description': 'Early Vancouver commuters',
         'is_through_traffic': True,
+        'base_type': 'commute_early',
     },
 
     # Salem/South commuters (I-5 South)
@@ -429,6 +431,7 @@ TRIP_TYPES = {
         'dest_strategy': 'weighted_distance',
         'description': 'Salem/South commuters to Portland',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
     'commute_clackamas_in': {
         'probability': 0.03,
@@ -439,6 +442,7 @@ TRIP_TYPES = {
         'dest_strategy': 'weighted_distance',
         'description': 'Clackamas/Oregon City commuters via I-205',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
 
     # East side commuters (I-84)
@@ -451,6 +455,7 @@ TRIP_TYPES = {
         'dest_strategy': 'weighted_distance',
         'description': 'Gresham/East county commuters via I-84',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
 
     # West side commuters (US-26)
@@ -463,10 +468,12 @@ TRIP_TYPES = {
         'dest_strategy': 'weighted_distance',
         'description': 'Hillsboro/West commuters via US-26',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
 
     # === THROUGH TRAFFIC - PASSING THROUGH ===
     # These are travelers passing completely through Portland
+    # Use commute_regular as base since most pass-through is commute/business
 
     'through_i5_north_south': {
         'probability': 0.03,
@@ -477,6 +484,7 @@ TRIP_TYPES = {
         'dest_strategy': 'specific',
         'description': 'Through traffic: Vancouver to Salem on I-5',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
     'through_i5_south_north': {
         'probability': 0.03,
@@ -487,6 +495,7 @@ TRIP_TYPES = {
         'dest_strategy': 'specific',
         'description': 'Through traffic: Salem to Vancouver on I-5',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
     'through_i84_to_i5_south': {
         'probability': 0.015,
@@ -497,6 +506,7 @@ TRIP_TYPES = {
         'dest_strategy': 'specific',
         'description': 'Through traffic: Hood River to Salem via I-84/I-5',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
     'through_us26_to_i5': {
         'probability': 0.015,
@@ -507,9 +517,11 @@ TRIP_TYPES = {
         'dest_strategy': 'specific',
         'description': 'Through traffic: Coast to I-5 South',
         'is_through_traffic': True,
+        'base_type': 'commute_regular',
     },
 
     # === FREIGHT / TRUCKING ===
+    # Freight stays as its own type - trucks are genuinely different
     'freight_i5_corridor': {
         'probability': 0.02,
         'departure': (300, 240),   # Early morning bias
@@ -519,6 +531,7 @@ TRIP_TYPES = {
         'dest_strategy': 'specific',
         'description': 'Freight trucks on I-5 corridor',
         'is_through_traffic': True,
+        'base_type': 'delivery_driver',  # Use delivery color for freight
     },
     'freight_i84_corridor': {
         'probability': 0.01,
@@ -529,6 +542,7 @@ TRIP_TYPES = {
         'dest_strategy': 'weighted_distance',
         'description': 'Freight from east to Portland industrial areas',
         'is_through_traffic': True,
+        'base_type': 'delivery_driver',
     },
 
     # === WEEKEND/RECREATIONAL THROUGH TRAFFIC ===
@@ -541,6 +555,7 @@ TRIP_TYPES = {
         'dest_strategy': 'specific',
         'description': 'Portland residents heading to the coast',
         'is_through_traffic': True,
+        'base_type': 'park_recreation',  # Recreational trip
     },
     'mountain_trip': {
         'probability': 0.008,
@@ -551,6 +566,7 @@ TRIP_TYPES = {
         'dest_strategy': 'specific',
         'description': 'Portland residents heading to Mt Hood',
         'is_through_traffic': True,
+        'base_type': 'park_recreation',
     },
 }
 

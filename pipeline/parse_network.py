@@ -126,11 +126,32 @@ class RoadHandler(osmium.SimpleHandler):
         if highway not in ROAD_TYPES:
             return
 
+        # Comprehensive one-way detection
+        oneway_tag = tags.get('oneway', '').lower()
+        junction = tags.get('junction', '').lower()
+
+        # Explicit one-way tags
+        is_oneway = oneway_tag in ('yes', 'true', '1')
+
+        # Reverse one-way (oneway=-1 means travel opposite to node order)
+        is_reverse_oneway = oneway_tag == '-1'
+
+        # Implicit one-way: motorways and motorway_links
+        if highway in ('motorway', 'motorway_link'):
+            # Motorways are one-way unless explicitly marked otherwise
+            if oneway_tag not in ('no', 'false', '0'):
+                is_oneway = True
+
+        # Roundabouts are implicitly one-way
+        if junction == 'roundabout':
+            is_oneway = True
+
         self.ways.append({
             'id': w.id,
             'nodes': [n.ref for n in w.nodes],
             'highway': highway,
-            'oneway': tags.get('oneway') == 'yes',
+            'oneway': is_oneway,
+            'reverse_oneway': is_reverse_oneway,  # Nodes need to be reversed
             'maxspeed': self._parse_speed(tags.get('maxspeed')),
             'lanes': self._parse_lanes(tags.get('lanes')),
             # Phase 2: Directional lane data
@@ -239,6 +260,102 @@ def haversine_distance(lon1: float, lat1: float, lon2: float, lat2: float) -> fl
     return R * c
 
 
+def find_dead_ends_and_orphans(edges: List[Edge], num_nodes: int) -> Tuple[Set[int], Set[int]]:
+    """
+    Find dead-end nodes (have incoming but no outgoing edges on highways)
+    and orphan start nodes (have outgoing but no incoming edges on highways).
+
+    Returns: (dead_ends, orphan_starts)
+    """
+    incoming = set()
+    outgoing = set()
+
+    for edge in edges:
+        if edge.road_type == 0:  # Only check highways
+            incoming.add(edge.to_node)
+            outgoing.add(edge.from_node)
+
+    dead_ends = incoming - outgoing  # Have incoming but no outgoing
+    orphan_starts = outgoing - incoming  # Have outgoing but no incoming
+
+    return dead_ends, orphan_starts
+
+
+def snap_dead_ends_to_orphans(nodes: List[Node], edges: List[Edge],
+                               snap_distance: float = 50.0) -> List[Edge]:
+    """
+    Fix connectivity gaps by connecting dead-end nodes to nearby orphan start nodes.
+
+    Instead of merging nodes, we add short connecting edges.
+    This preserves the graph structure while fixing routing.
+
+    Returns: list of additional edges to add
+    """
+    dead_ends, orphan_starts = find_dead_ends_and_orphans(edges, len(nodes))
+
+    if not dead_ends or not orphan_starts:
+        return []
+
+    print(f"  Found {len(dead_ends)} highway dead-ends and {len(orphan_starts)} orphan starts")
+
+    # Build spatial index for orphan starts
+    cell_size = snap_distance / 111000  # degrees
+    grid = {}
+    for node_id in orphan_starts:
+        lon, lat = nodes[node_id].lon, nodes[node_id].lat
+        cx = int(lon / cell_size)
+        cy = int(lat / cell_size)
+        if (cx, cy) not in grid:
+            grid[(cx, cy)] = []
+        grid[(cx, cy)].append(node_id)
+
+    # For each dead-end, find nearby orphan starts
+    new_edges = []
+    next_edge_id = max(e.id for e in edges) + 1
+
+    for dead_end_id in dead_ends:
+        dead_lon = nodes[dead_end_id].lon
+        dead_lat = nodes[dead_end_id].lat
+        cx = int(dead_lon / cell_size)
+        cy = int(dead_lat / cell_size)
+
+        best_match = None
+        best_dist = snap_distance
+
+        # Check neighboring cells
+        for dx in [-1, 0, 1]:
+            for dy in [-1, 0, 1]:
+                cell = (cx + dx, cy + dy)
+                if cell not in grid:
+                    continue
+
+                for orphan_id in grid[cell]:
+                    orphan_lon = nodes[orphan_id].lon
+                    orphan_lat = nodes[orphan_id].lat
+                    dist = haversine_distance(dead_lon, dead_lat, orphan_lon, orphan_lat)
+
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_match = orphan_id
+
+        if best_match is not None:
+            # Add a connecting edge
+            new_edges.append(Edge(
+                id=next_edge_id,
+                from_node=dead_end_id,
+                to_node=best_match,
+                length=best_dist,
+                speed_limit=80,  # Highway speed
+                lanes=2,
+                oneway=True,
+                road_type=0,  # Highway
+                is_bottleneck=False
+            ))
+            next_edge_id += 1
+
+    return new_edges
+
+
 def build_graph(handler: RoadHandler) -> Tuple[List[Node], List[Edge]]:
     """Build graph from parsed OSM data."""
 
@@ -272,6 +389,7 @@ def build_graph(handler: RoadHandler) -> Tuple[List[Node], List[Edge]]:
             lon, lat = handler.nodes[old_id]
             nodes.append(Node(new_id, lon, lat))
 
+
     # Build edges
     edges = []
     edge_id = 0
@@ -280,6 +398,7 @@ def build_graph(handler: RoadHandler) -> Tuple[List[Node], List[Edge]]:
         road_type = ROAD_TYPES[way['highway']]
         speed = way['maxspeed'] or DEFAULT_SPEEDS[road_type]
         oneway = way['oneway']
+        reverse_oneway = way.get('reverse_oneway', False)
 
         # Get directional lane counts
         forward_lanes, backward_lanes = get_lane_count_for_way(way)
@@ -305,15 +424,25 @@ def build_graph(handler: RoadHandler) -> Tuple[List[Node], List[Edge]]:
                         lon2, lat2 = handler.nodes[n2]
                         length += haversine_distance(lon1, lat1, lon2, lat2)
 
-                # Add forward edge with forward lane count
-                edges.append(Edge(
-                    edge_id, old_to_new[from_id], old_to_new[to_id],
-                    length, speed, forward_lanes, oneway, road_type
-                ))
-                edge_id += 1
+                # Handle reverse one-way (oneway=-1): swap direction
+                if reverse_oneway:
+                    # For oneway=-1, travel is opposite to node order
+                    edges.append(Edge(
+                        edge_id, old_to_new[to_id], old_to_new[from_id],
+                        length, speed, forward_lanes, True, road_type  # Mark as one-way
+                    ))
+                    edge_id += 1
+                else:
+                    # Add forward edge with forward lane count
+                    edges.append(Edge(
+                        edge_id, old_to_new[from_id], old_to_new[to_id],
+                        length, speed, forward_lanes, oneway, road_type
+                    ))
+                    edge_id += 1
 
-                # Add reverse edge with backward lane count if not oneway
-                if not oneway:
+                # Add reverse edge with backward lane count if not one-way
+                # (skip for both regular oneway and reverse_oneway)
+                if not oneway and not reverse_oneway:
                     edges.append(Edge(
                         edge_id, old_to_new[to_id], old_to_new[from_id],
                         length, speed, backward_lanes, False, road_type
@@ -321,6 +450,13 @@ def build_graph(handler: RoadHandler) -> Tuple[List[Node], List[Edge]]:
                     edge_id += 1
 
                 segment_start = i
+
+    # Fix highway connectivity gaps by adding edges between dead-ends and orphan starts
+    print("Checking for highway connectivity gaps...")
+    new_edges = snap_dead_ends_to_orphans(nodes, edges, snap_distance=50.0)
+    if new_edges:
+        print(f"  Added {len(new_edges)} edges to fix connectivity gaps")
+        edges.extend(new_edges)
 
     return nodes, edges
 
